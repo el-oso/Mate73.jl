@@ -598,6 +598,8 @@ function matwrite(path::String, w::MatWriter)
     while length(out) < USERBLOCK
         push!(out, 0x00)
     end
+    # MATLAB detects the file format from these bytes: version 0x0200 (v7.3), then "IM" (little-endian)
+    out[125:128] = UInt8[0x00, 0x02, 0x49, 0x4D]
 
     # Superblock version 2. Addresses stored in the file are relative to the base address,
     # which is the superblock's own position; the end-of-file address is absolute.
