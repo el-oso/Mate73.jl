@@ -25,7 +25,11 @@ MATLAB may store the count as a complex number. The real part holds the millisec
 imaginary part holds a smaller step than a millisecond, which a `DateTime` cannot keep, so it
 is dropped.
 """
-@inline millisecondsdate(ms::Real) = DateTime(1970, 1, 1) + Millisecond(round(Int64, ms))
+@inline function millisecondsdate(ms::Real)
+    # MATLAB's `NaT` is stored as NaN.
+    isfinite(ms) || error("a MATLAB datetime holds NaT or an infinite date, which a DateTime cannot hold")
+    return DateTime(1970, 1, 1) + Millisecond(round(Int64, ms))
+end
 @inline millisecondsdate(ms::Complex) = millisecondsdate(real(ms))
 
 """
@@ -44,13 +48,11 @@ function matread(f::MatFile, key, ::Type{Array{DateTime, N}}) where {N}
     class == DATETIME_CLASS ||
         error("variable \"", name, "\" is not a MATLAB datetime; its class is \"", class, "\"")
 
-    addr = objectproperty(f, objinfo(f.h5, address(f, key)), "data")
-    values = matread(f, MatRef(addr), Array{ComplexF64, N})
-    out = Array{DateTime, N}(undef, size(values))
-    for i in eachindex(values)
-        out[i] = millisecondsdate(values[i])
+    data = MatRef(objectproperty(f, objinfo(f.h5, address(f, key)), "data"))
+    if objinfo(f.h5, data.addr).dt_class == DT_COMPOUND
+        return map(millisecondsdate, matread(f, data, Array{ComplexF64, N}))
     end
-    return out
+    return map(millisecondsdate, matread(f, data, Array{Float64, N}))
 end
 
 """
@@ -181,6 +183,12 @@ function tablecolumns(f::MatFile, key, names::Vector{String})
     return out
 end
 
+"The only column of a table variable, which may also hold several side by side."
+function onecolumn(a::Matrix)
+    isone(size(a, 2)) || error("a column of this table is itself a matrix of ", size(a, 2), " columns")
+    return vec(a)
+end
+
 """
     matread(f, name, NamedTuple{names,types}) -> NamedTuple
 
@@ -210,7 +218,7 @@ takes the result as it is. No dependency is needed for that.
         T <: Vector ||
             return :(error("a table column must be asked for as a Vector type, not ", $T))
         # A column is stored as one column of a matrix, so the read is a matrix read.
-        push!(reads, :(vec(matread(f, columns[$(length(reads) + 1)], Matrix{$(eltype(T))}))))
+        push!(reads, :(onecolumn(matread(f, columns[$(length(reads) + 1)], Matrix{$(eltype(T))}))))
     end
     return quote
         columns = tablecolumns(f, key, $names)

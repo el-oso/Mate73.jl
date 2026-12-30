@@ -223,10 +223,10 @@ stops. Neither case is a silent success.
 |---|---|---|
 | Superblock | version 0 | version 2 |
 | Object headers | version 1 | version 2 |
-| Groups | local heap and a version 1 tree | link messages |
+| Groups | local heap and a version 1 tree | link messages, in a heap past 8 of them |
 
 MATLAB writes the left column. The HDF5 C library writes the right column. HDF5.jl, MAT.jl and
-this package all write the right column. MATLAB reads both.
+this package all write the right column. This package never uses the heap. MATLAB reads both.
 
 The bytes of an array sit in one of 3 layouts:
 
@@ -246,7 +246,8 @@ deflate and shuffle filters.
 - superblock version 2
 - version 2 object headers
 - a root group made of link messages
-- arrays in one block each, with no compression
+- arrays in one block each, or in blocks of about 64 KB compressed with deflate, when that is
+  smaller; each block is also shuffled first where that helps
 - the `MATLAB_` notes beside each array
 
 Version 2 parts each carry a running total of their own bytes. The HDF5 C library checks these
@@ -283,13 +284,18 @@ A cell holds no values. It holds the address of each item, as a library catalogu
 shelf number. The items themselves are written in a hidden entry named `#refs#`, which is where
 MATLAB puts them too. An item must be linked under some name, or nothing could walk to it.
 
-This package does not compress. Files are therefore larger than the files MATLAB writes.
+Large arrays are compressed when that makes them smaller. To write larger files faster, use
+`MatWriter(compress = false)`.
+
+A name must be a letter, then letters, digits and underscores. A field name may also start with an
+underscore. Any other name stops with an error.
 
 ### Writing back what you read
 
 **A `Dict` becomes a struct. Any other array, such as `Array{Any}`, becomes a cell array of
-the same shape.** These are what `matread(path)` and MAT.jl give back, so a whole file read
-either way can be written again:
+the same shape.** These are what `matread(path)` and MAT.jl give back, so a file read either way
+can be written again, unless it holds something from the table above that is not written, such as
+complex numbers or a `datetime`:
 
 ```julia
 matwrite("copy.mat", matread("original.mat"))
@@ -383,8 +389,6 @@ Nothing here is a decision against the feature. It is work not done.
 - **Writing struct arrays, tables and objects as themselves.** They are written in the simpler
   form above, so MATLAB reads a cell array or a struct in their place.
 - **Writing sparse arrays as sparse.** A sparse array is written as a full one.
-- **Compression on write.** Every array goes in one block, so a file is larger than the one
-  MATLAB writes for the same data.
 - **The row names of a table.** Only the columns are read.
 - **The value a class gives a property in its own definition.** An object that never set the
   property lists no property at all.
@@ -398,8 +402,8 @@ So sparse support has to arrive as an optional dependency, off the path every ot
 ### Limits of the reader itself
 
 The package reads the shapes MATLAB writes. Another tool can write HDF5 that MATLAB never
-would, and those stop with an error: fractal heap groups, superblock versions 1 and 3, data
-layout version 4, shared header messages, and filters other than deflate and shuffle.
+would, and those stop with an error: superblock version 1, data layout versions from 4 on, shared
+header messages, and filters other than deflate and shuffle.
 
 Two limits are fixed in the code: 8 dimensions for one array, and 4 filters for one array.
 MATLAB stays far below both.

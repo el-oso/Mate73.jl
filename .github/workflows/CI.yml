@@ -83,3 +83,25 @@ jobs:
           julia --project=trim trim/trimcheck.jl
       - name: Build a binary and compare against the Julia path
         run: julia --project=. juliac/build.jl
+
+  matlab:
+    # The only check that MATLAB itself opens the files. libhdf5 and MAT.jl read files MATLAB
+    # refuses, so no other job covers it. A public repository needs no MATLAB license.
+    name: MATLAB
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1.12'
+      - uses: julia-actions/cache@v2
+      - uses: julia-actions/julia-buildpkg@v1
+      - uses: matlab-actions/setup-matlab@v3
+      - name: Write a file with Mate73
+        run: julia --project=. matlab/roundtrip.jl write
+      - name: Read it in MATLAB
+        uses: matlab-actions/run-command@v3
+        with:
+          command: addpath('matlab'); check_ours
+      - name: Read MATLAB's file with Mate73
+        run: julia --project=. matlab/roundtrip.jl read

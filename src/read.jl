@@ -656,9 +656,34 @@ end
 # then captured by a closure is boxed, and the box reads infer `Any`, which `--trim=safe`
 # rejects — the same shape whether the closure is `ntuple`'s or written by hand.
 function emptyarray(::Type{Array{T, N}}, dims::Vector{Int}, name::String) where {T, N}
-    length(dims) == N ||
-        error("empty variable \"", name, "\" has rank ", length(dims), ", not ", N)
+    n = length(dims)
+    # As in `rankfits`, dimensions of 1 past the ones asked for say nothing.
+    fits = n >= N
+    for k in (N + 1):n
+        fits &= isone(dims[k])
+    end
+    fits || error("empty variable \"", name, "\" has rank ", n, ", not ", N)
+    # The dimensions are the stored contents, so nothing else has checked them.
+    prod(dims) == 0 || error(
+        "variable \"", name, "\" is marked empty, but its dimensions hold ", prod(dims), " elements",
+    )
     return Array{T, N}(undef, ntuple(k -> dims[k], Val(N)))
+end
+
+"""
+Check the MATLAB class of an empty array against `T`. Its stored numbers are its dimensions, so
+the class is the only thing that says what it is an empty array of.
+"""
+function checkemptyclass(oi::ObjInfo, ::Type{T}, name::String) where {T}
+    # A "canonical empty" is the `[]` MATLAB shares between the unset items of cells.
+    (oi.mclass == matlab_class(real(T)) || oi.mclass == "canonical empty") ||
+        error("empty variable \"", name, "\" is a MATLAB ", oi.mclass, ", not ", matlab_class(real(T)))
+    return nothing
+end
+function checkemptyclass(oi::ObjInfo, ::Type{MatRef}, name::String)
+    (oi.mclass == "cell" || oi.mclass == "struct") ||
+        error("empty variable \"", name, "\" is a MATLAB ", oi.mclass, ", not a cell array")
+    return nothing
 end
 
 """
@@ -706,7 +731,10 @@ function readplain(f::MatFile, key, ::Type{Array{T, N}}) where {T, N}
         "variable \"", name, "\" is a struct, not an array; read one field of it instead",
     )
 
-    oi.mempty && return emptyarray(Array{T, N}, matsize(f.h5, oi), name)
+    if oi.mempty
+        checkemptyclass(oi, T, name)
+        return emptyarray(Array{T, N}, matsize(f.h5, oi), name)
+    end
 
     rankfits(oi.dims, oi.nd, N) ||
         error("variable \"", name, "\" has rank ", oi.nd, ", not ", N)
@@ -742,7 +770,6 @@ function readvalues!(out::Array{T}, f::MatFile, oi::ObjInfo, name::String) where
     isempty(out) && return out
 
     if oi.layout == LAYOUT_CHUNKED
-        oi.chunk_btree >= 0 || error("variable \"", name, "\" is chunked but has no chunk index")
         return readchunked!(out, f.h5, oi)
     end
     (oi.layout == LAYOUT_COMPACT || oi.layout == LAYOUT_CONTIGUOUS) ||
@@ -860,17 +887,10 @@ function matread(f::MatFile, key, ::Type{String})
         "variable \"", name, "\" is not a 1xN char array; it has rank ", length(dims),
         " and first dimension ", dims[1]
     )
-    b = f.h5.buf
-    off = oi.data_off
-    oi.data_off >= 0 || error("variable \"", name, "\" has no allocated storage")
     if oi.dt_size == 1
-        return String(b[(off + 1):(off + n)])
+        return String(readvalues!(Vector{UInt8}(undef, n), f, oi, name))
     elseif oi.dt_size == 2
-        units = Vector{UInt16}(undef, n)
-        for i in 1:n
-            units[i] = unsafe_trunc(UInt16, readuint(b, off + (i - 1) * 2, 2))
-        end
-        return transcode(String, units)
+        return transcode(String, readvalues!(Vector{UInt16}(undef, n), f, oi, name))
     end
     return error("variable \"", name, "\" stores ", oi.dt_size, "-byte characters")
 end

@@ -55,6 +55,9 @@ end
         matwrite(path, "x" => [1.0])
         bytes = read(path)
         @test startswith(String(bytes[1:20]), "MATLAB 7.3 MAT-file")
+        # Version 0x0200 and the endian mark, which MATLAB recognizes the format by. Neither
+        # libhdf5 nor MAT.jl needs them, so reading the file back does not cover them.
+        @test bytes[125:128] == UInt8[0x00, 0x02, 0x49, 0x4d]
         # The HDF5 signature sits after the user block, which is what makes the banner legal.
         @test bytes[513:520] == UInt8[0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a]
     end
@@ -240,5 +243,86 @@ end
         t = MAT.matread(path)["t"]
         @test t["a"] == [1.0, 2.0]
         @test t["b"] == [3.0, 4.0]
+    end
+end
+
+@testitem "names MATLAB cannot use are refused" setup = [Fixtures] begin
+    using Mate73: matwrite, MatWriter
+
+    for name in ("1x", "a b", "a-b", "ü", "a\0b")
+        @test_throws "cannot be a name" push!(MatWriter(), name, 1.0)
+        @test_throws "cannot be a name" push!(MatWriter(), "s", Dict(name => 1.0))
+    end
+    @test_throws "cannot be a name" push!(MatWriter(), "s", Dict("#refs#" => 1.0))
+    @test_throws "cannot be a name" push!(MatWriter(), "_x", 1.0)
+    push!(MatWriter(), "s", Dict("_x" => 1.0))
+    @test_throws "needs a name" push!(MatWriter(), "", 1.0)
+    path = joinpath(mktempdir(), "long.mat")
+    @test_throws "does not fit" matwrite(path, "x"^65535 => 1.0)
+    @test !isfile(path)
+end
+
+@testitem "a value that cannot be written leaves the writer as it was" setup = [Fixtures] begin
+    using Mate73: matwrite, MatWriter, matread
+    import MAT
+
+    path = joinpath(mktempdir(), "out.mat")
+    w = push!(MatWriter(), "a", (1.0, "b"))
+    @test_throws MethodError push!(w, "c", Any[1.0, Any[2.0, nothing]])
+    @test_throws MethodError push!(w, "s", Dict("x" => nothing))
+    push!(w, "c", (3.0,))
+    push!(w, "s", (x = 1.0,))
+    matwrite(path, w)
+    for d in (matread(path), MAT.matread(path))
+        @test sort(collect(keys(d))) == ["a", "c", "s"]
+        @test only(d["c"])[1] == 3.0
+    end
+end
+
+@testitem "structs without fields and arrays without dimensions" setup = [Fixtures] begin
+    using Mate73: matwrite, matread
+    import MAT
+
+    path = joinpath(mktempdir(), "out.mat")
+    none = Dict{String, Any}()
+    matwrite(
+        path, "s" => (;), "t" => (a = (;),), "x" => fill(2.0), "e" => Dict{String, Any}[],
+        "c" => fill!(Array{Any, 0}(undef), "one"), "l" => fill('a'), "m" => Union{Float64, Int}[1.0, 2],
+        "r" => Matrix{Char}(undef, 1, 0),
+    )
+    @test MAT.matread(path)["t"]["a"] == none
+    d = matread(path)
+    @test d["s"] == none && d["t"]["a"] == none
+    @test d["x"] == [2.0;;]
+    @test d["c"] == Any["one";;] && d["l"] == "a" && d["r"] == ""
+    @test [only(x) for x in d["m"]] == [1, 2]
+    @test d["e"] isa Vector{Dict{String, Any}} && isempty(d["e"])
+end
+
+@testitem "writing over an open file leaves its reader intact" setup = [Fixtures] begin
+    using Mate73: matwrite, matopen, matread
+
+    path = joinpath(mktempdir(), "out.mat")
+    matwrite(path, "a" => ones(100, 100))
+    f = matopen(path)
+    matwrite(path, "b" => 1.0)
+    @test matread(f, "a") == ones(100, 100)
+    @test collect(keys(matread(path))) == ["b"]
+    @test readdir(dirname(path)) == ["out.mat"]
+
+    if !Sys.iswindows()
+        chmod(path, 0o600)
+        link = joinpath(dirname(path), "link.mat")
+        symlink(path, link)
+        matwrite(link, "c" => 1.0)
+        @test islink(link)
+        @test filemode(path) & 0o777 == 0o600
+        @test collect(keys(matread(path))) == ["c"]
+        # Root may write to a read-only file, so there is nothing to refuse it.
+        chmod(path, 0o400)
+        if ccall(:geteuid, Cuint, ()) > 0
+            @test_throws SystemError matwrite(path, "d" => 1.0)
+            @test collect(keys(matread(path))) == ["c"]
+        end
     end
 end

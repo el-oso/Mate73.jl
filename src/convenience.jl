@@ -71,9 +71,15 @@ function readtable(f::MatFile, oi::ObjInfo)
     length(varnames) == length(data) ||
         error("this MATLAB table has ", length(varnames), " column names for ", length(data), " columns")
     names = ntuple(i -> Symbol(matread(f, varnames[i], String)), length(varnames))
-    columns = ntuple(i -> vec(matread(f, data[i])), length(data))
+    columns = ntuple(i -> tablecolumn(matread(f, data[i])), length(data))
     return NamedTuple{names}(columns)
 end
+
+# A table variable has one row for each row of the table. Most have one column, which is a
+# vector here; one that is itself a matrix stays one. Text of one row comes back as a `String`.
+tablecolumn(a::AbstractArray) = ndims(a) == 2 && isone(size(a, 2)) ? vec(a) : a
+tablecolumn(s::String) = [s]
+tablecolumn(x) = x
 
 # The number of dimensions comes from the file, so the typed read is reached through a ladder.
 function readrank(f::MatFile, key, ::Type{T}, n::Int) where {T}
@@ -112,6 +118,7 @@ What you get:
 | text of any other shape | an `Array{Char}` |
 | a cell array | an `Array{Any}`, with each item read |
 | a struct | a `Dict{String,Any}` |
+| an empty struct array | an empty `Array{Dict{String,Any}}` |
 | an object | a `Dict{String,Any}` of its properties |
 | `datetime` | an `Array{DateTime}` |
 | `string`, `categorical` | an `Array{String}` |
@@ -162,7 +169,15 @@ function matread(f::MatFile, key)
         (classof(oi.mclass) == MAT_STRUCT && prod(dims) == 1) && return Dict{String, Any}()
         # An empty cell holds no items, so it has no element type to read; it is an `Array{Any}`
         # as any other cell is.
-        classof(oi.mclass) == MAT_CELL && return Array{Any}(undef, dims...)
+        class = classof(oi.mclass)
+        # A "canonical empty" is the `[]` MATLAB shares between the unset items of cells.
+        (class == MAT_UNSUPPORTED && oi.mclass != "canonical empty") && error(
+            "variable \"", name, "\" is an empty array of the MATLAB class \"", oi.mclass, "\", which is not read",
+        )
+        prod(dims) == 0 || error("variable \"", name, "\" is marked empty, but its dimensions are not")
+        class == MAT_CELL && return Array{Any}(undef, dims...)
+        class == MAT_STRUCT && return Array{Dict{String, Any}}(undef, dims...)
+        (class == MAT_CHAR && length(dims) == 2 && dims[1] <= 1 && iszero(dims[2])) && return ""
         return readrank(f, key, classelementtype(classof(oi.mclass)), length(dims))
     end
 
@@ -176,7 +191,8 @@ function matread(f::MatFile, key)
     values = readrank(f, key, elementtype(oi, name), oi.nd)
     # A cell array holds marks; follow each one so the caller sees the values.
     eltype(values) === MatRef || return values
-    return map(r -> matread(f, r), values)
+    out = Array{Any}(undef, size(values))
+    return map!(r -> matread(f, r), out, values)
 end
 
 """

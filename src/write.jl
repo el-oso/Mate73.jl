@@ -2,9 +2,10 @@
 #
 # The target is the shape libhdf5 produces, which is what MAT.jl and HDF5.jl write and what
 # MATLAB reads back: a 512-byte user block holding the MATLAB banner, superblock version 2,
-# version-2 object headers, a root group whose members are link messages, and contiguous
-# uncompressed datasets. Choosing that over the old-style groups MATLAB itself writes avoids
-# local heaps and version-1 B-trees entirely.
+# version-2 object headers, and a root group whose members are link messages. Choosing that over
+# the old-style groups MATLAB itself writes avoids local heaps. An array worth compressing is
+# stored in chunks, deflated and perhaps shuffled, found through a version-1 B-tree. Any other
+# array is one contiguous block.
 
 const MAT_BANNER = "MATLAB 7.3 MAT-file, Platform: Julia, Created by Mate73.jl"
 const USERBLOCK = 512
@@ -12,6 +13,7 @@ const UNDEF_ADDR = typemax(UInt64)
 
 @inline function putuint!(v::Vector{UInt8}, x::Integer, n::Int)
     u = UInt64(x)
+    iszero(u >> (8 * n)) || error(u, " does not fit the ", n, " bytes the file format gives it")
     for i in 0:(n - 1)
         push!(v, unsafe_trunc(UInt8, u >> (8 * i)))
     end
@@ -24,6 +26,21 @@ end
 const NODE_GROUP = 0
 const NODE_DATASET = 1
 const NODE_CELL = 2
+
+"""
+How a compressed dataset is cut up. `dims` and `shape` are the extents of the dataset and of
+one chunk, in HDF5 order, each followed by the element size as HDF5 stores them. `sizes` holds
+the stored bytes of each chunk, in file order, and is empty for a contiguous dataset. `masks`
+holds the filters each chunk skipped, one bit for each filter of the pipeline.
+"""
+struct Chunks
+    dims::Vector{Int}
+    shape::Vector{Int}
+    sizes::Vector{Int}
+    masks::Vector{Int}
+end
+
+const CONTIGUOUS = Chunks(Int[], Int[], Int[], Int[])
 
 """
     MatNode
@@ -42,20 +59,21 @@ struct MatNode
     attributes::Vector{Vector{UInt8}}
     data::Vector{UInt8}
     children::Vector{Int}
+    chunks::Chunks
 end
 
 groupnode(name::String, attrs::Vector{Vector{UInt8}}) =
-    MatNode(name, NODE_GROUP, UInt8[], UInt8[], attrs, UInt8[], Int[])
+    MatNode(name, NODE_GROUP, UInt8[], UInt8[], attrs, UInt8[], Int[], CONTIGUOUS)
 
 function datasetnode(
         name::String, datatype::Vector{UInt8}, dataspace::Vector{UInt8},
-        attrs::Vector{Vector{UInt8}}, data::Vector{UInt8},
+        attrs::Vector{Vector{UInt8}}, data::Vector{UInt8}, chunks::Chunks = CONTIGUOUS,
     )
-    return MatNode(name, NODE_DATASET, datatype, dataspace, attrs, data, Int[])
+    return MatNode(name, NODE_DATASET, datatype, dataspace, attrs, data, Int[], chunks)
 end
 
 """
-    MatWriter()
+    MatWriter(; compress = true)
 
 Collect variables, then give the result to [`matwrite`](@ref).
 
@@ -63,25 +81,57 @@ Use this when you build a set of variables in a loop. Add each one with `push!`.
 
 Nothing is written until the end. The place of each array in the file depends on the size of
 every other array, so all sizes must be known first.
+
+Large arrays are compressed when that makes them smaller. Give `compress = false` to write
+larger files faster.
 """
 struct MatWriter
     nodes::Vector{MatNode}
+    taken::Set{Tuple{Int, String}}   # each name in use, with the node it is under
+    compress::Bool
 end
 
 "The root group is always the first node, so its position is a constant."
 const ROOT = 1
 
-MatWriter() = MatWriter(MatNode[groupnode("", Vector{UInt8}[])])
+MatWriter(; compress::Bool = true) =
+    MatWriter(MatNode[groupnode("", Vector{UInt8}[])], Set{Tuple{Int, String}}(), compress)
+
+"The name of the group that holds the items of every cell array."
+const REFS = "#refs#"
+
+"""
+Error unless `name` is a letter, then letters, digits and underscores, all of them ASCII. The
+name of a struct field may also start with an underscore, as MAT.jl gives the properties an
+object was given by `addprop`.
+"""
+function checkname(name::String, field::Bool)
+    isempty(name) && error("a variable needs a name")
+    ok = true
+    for (i, c) in enumerate(codeunits(name))
+        letter = UInt8('a') <= (c | 0x20) <= UInt8('z')
+        digit = UInt8('0') <= c <= UInt8('9')
+        ok &= letter || (i > 1 && digit) || ((field || i > 1) && c == UInt8('_'))
+    end
+    ok || error(
+        "\"", name, "\" cannot be a name: a MATLAB name starts with a letter and may not hold ",
+        "anything but letters, digits and \"_\"",
+    )
+    return nothing
+end
 
 "Add `node` under `parent` and give back its position."
 function addnode!(w::MatWriter, parent::Int, node::MatNode)
-    isempty(node.name) && error("a variable needs a name")
-    occursin('/', node.name) &&
-        error("\"", node.name, "\" cannot be a name: a name may not hold a \"/\"")
-    for c in w.nodes[parent].children
-        w.nodes[c].name == node.name &&
-            error("\"", node.name, "\" is already written here; every name must differ")
-    end
+    # Items of cells are numbered, not named.
+    (parent != ROOT && w.nodes[parent].name == REFS) || checkname(node.name, parent != ROOT)
+    return linknode!(w, parent, node)
+end
+
+function linknode!(w::MatWriter, parent::Int, node::MatNode)
+    key = (parent, node.name)
+    key in w.taken &&
+        error("\"", node.name, "\" is already written here; every name must differ")
+    push!(w.taken, key)
     push!(w.nodes, node)
     i = length(w.nodes)
     push!(w.nodes[parent].children, i)
@@ -156,6 +206,32 @@ function layout_message(addr::Int, nbytes::Int)
     push!(v, 0x03, 0x01)
     putuint!(v, addr, 8)
     putuint!(v, nbytes, 8)
+    return v
+end
+
+"Data layout message body, version 3, chunked storage with its B-tree at `addr`."
+function chunked_layout_message(addr::Int, shape::Vector{Int})
+    v = UInt8[0x03, 0x02, UInt8(length(shape))]
+    putuint!(v, addr, 8)
+    for d in shape
+        putuint!(v, d, 4)
+    end
+    return v
+end
+
+# Bits of a chunk's filter mask, in the order `pipeline_message` lists the filters.
+const SKIP_SHUFFLE = 1
+const SKIP_DEFLATE = 2
+
+"Filter pipeline message body, version 2: shuffle elements of `elsize` bytes, then deflate."
+function pipeline_message(elsize::Int)
+    v = UInt8[0x02, 0x02]                     # version 2, two filters
+    for (id, value) in ((FILTER_SHUFFLE, elsize), (FILTER_DEFLATE, DEFLATE_LEVEL))
+        putuint!(v, id, 2)
+        putuint!(v, 1, 2)                     # optional, so a chunk may skip it
+        putuint!(v, 1, 2)                     # one client value
+        putuint!(v, value, 4)
+    end
     return v
 end
 
@@ -261,7 +337,14 @@ function node_messages(w::MatWriter, i::Int, hdrs::Vector{Int}, data_addr::Int, 
     else
         push!(messages, (1, n.dataspace))
         push!(messages, (3, n.datatype))
-        push!(messages, (8, layout_message(data_addr, length(n.data))))
+        if isempty(n.chunks.sizes)
+            push!(messages, (8, layout_message(data_addr, length(n.data))))
+        else
+            # The root is the last node of the index, which follows the chunks.
+            root = data_addr + stored_size(n) - chunknodesize(n.chunks)
+            push!(messages, (8, chunked_layout_message(root, n.chunks.shape)))
+            push!(messages, (11, pipeline_message(n.chunks.shape[end])))
+        end
     end
     for a in n.attributes
         push!(messages, (12, a))
@@ -269,10 +352,278 @@ function node_messages(w::MatWriter, i::Int, hdrs::Vector{Int}, data_addr::Int, 
     return messages
 end
 
+# ── compressed datasets ─────────────────────────────────────────────────────
+
+# The level and the chunk size found in a file MATLAB wrote. The level is what the file states;
+# a reader does not use it, and a shuffled chunk is encoded at a lower one.
+const DEFLATE_LEVEL = 3
+const CHUNK_TARGET = 65536
+
+# The ways a chunk may be encoded. Shuffling groups the first byte of every element, then the
+# second, and so on. It helps numbers whose leading bytes change slowly, and hurts numbers that
+# repeat whole.
+const PLAIN = 1
+const SHUFFLED = 2
+const SHUFFLED_RUNS = 3
+
+const PLAIN_OPTS = ZlibEncodeOptions(; level = DEFLATE_LEVEL)
+# On shuffled bytes a longer search takes more time and finds little more.
+const SHUFFLED_OPTS = ZlibEncodeOptions(; level = 1)
+# zlib's Z_RLE: only runs of one byte are looked for. On noise the full search takes most of
+# the time and finds nothing. Every one of these writes an ordinary deflate stream.
+const RUNS_OPTS = ZlibEncodeOptions(; level = 1, strategy = 3)
+
+# Chunks one choice between them holds for, at most.
+const CHOICE_SPAN = 16
+
+# Children in a full node of a chunk B-tree. Superblock version 2 has no field for it, so
+# readers assume HDF5's default, and every node takes the space of a full one.
+const CHUNK_FANOUT = 64
+
+"""
+Extents of one chunk, in HDF5 order. A chunk takes whole leading MATLAB dimensions, then part
+of one, then a single step of the rest. Its elements are therefore next to each other in
+memory, and the chunks follow each other in the order the index needs.
+"""
+function chunkshape(dims::Vector{Int}, elsize::Int)
+    shape = ones(Int, length(dims))
+    len = elsize
+    for k in length(dims):-1:1
+        pieces = cld(dims[k] * len, CHUNK_TARGET)
+        shape[k] = cld(dims[k], pieces)
+        pieces > 1 && break
+        len *= dims[k]
+    end
+    return shape
+end
+
+"Group the bytes of `raw` by their place in an element of `s` bytes; `unshuffle` undoes it."
+function shuffle!(out::Vector{UInt8}, raw::Vector{UInt8}, s::Int)
+    m = length(raw) ÷ s
+    for j in 0:(s - 1), i in 0:(m - 1)
+        out[j * m + i + 1] = raw[i * s + j + 1]
+    end
+    return out
+end
+
+"""
+Encode `raw` into `packed` the way `mode` says. Gives the size, or the size of `raw` when it
+did not shrink. `work` is scratch space as long as `raw`.
+"""
+function encode!(packed::Vector{UInt8}, work::Vector{UInt8}, raw::Vector{UInt8}, mode::Int, elsize::Int)
+    got = if mode == PLAIN
+        try_encode!(PLAIN_OPTS, packed, raw)
+    else
+        shuffle!(work, raw, elsize)
+        try_encode!(mode == SHUFFLED ? SHUFFLED_OPTS : RUNS_OPTS, packed, work)
+    end
+    return is_size(got) ? Int(Int64(got)) : length(raw)
+end
+
+"""
+True when more than 1 in 100 of the 8-byte stretches of `raw` that start at an element were met
+before in it. `seen` is a table of recent ones.
+
+This looks at the whole chunk. A look at part of one misses repeats further apart than the part
+is long, and the size of an encoding that does not search for repeats does not show them.
+"""
+function hasrepeats(raw::Vector{UInt8}, seen::Vector{UInt64}, elsize::Int)
+    fill!(seen, 0)
+    shift = 64 - trailing_zeros(length(seen))
+    found = 0
+    starts = 0:elsize:(length(raw) - 8)
+    for off in starts
+        x = readuint(raw, off, 8)
+        slot = Int((x * 0x9e3779b97f4a7c15) >> shift) + 1
+        found += seen[slot] == x
+        seen[slot] = x
+    end
+    return 100 * found > length(starts)
+end
+
+"""
+Compress `data`, an array of HDF5 dimensions `dims`. Gives back the bytes to store and how they
+are cut up, which is `data` itself in one block when chunks would not be smaller.
+"""
+function deflated(data::Vector{UInt8}, dims::Vector{Int}, elsize::Int)
+    shape = chunkshape(dims, elsize)
+    c = Chunks(vcat(dims, elsize), vcat(shape, elsize), Int[], Int[])
+    rawlen = prod(c.shape)
+    length(data) > chunknodesize(c) || return data, CONTIGUOUS
+
+    # The run of memory a row of chunks covers: everything up to and including the dimension
+    # that is cut. The last chunk of a run is padded with zeros to a whole one.
+    cut = something(findfirst(>(1), shape), length(shape))
+    run = prod(dims[cut:end]) * elsize
+
+    out = UInt8[]
+    raw = Vector{UInt8}(undef, rawlen)
+    work = Vector{UInt8}(undef, rawlen)
+    packed = Vector{UInt8}(undef, rawlen - 1)
+    other = Vector{UInt8}(undef, rawlen - 1)
+    seen = Vector{UInt64}(undef, 4096)
+
+    # Trying every way on every chunk would cost the sum of them, so a choice is kept for the
+    # chunks that follow while they come out no larger than the one it was made on.
+    mode = PLAIN
+    expected = 0
+    left = 0
+    for start in 0:run:(length(data) - 1), off in start:rawlen:(start + run - 1)
+        n = min(rawlen, start + run - off)
+        copyto!(raw, 1, data, off + 1, n)
+        fill!(view(raw, (n + 1):rawlen), 0x00)
+
+        size = rawlen
+        keep = left > 0 && !(mode == SHUFFLED_RUNS && hasrepeats(raw, seen, elsize))
+        if keep
+            size = encode!(packed, work, raw, mode, elsize)
+            keep = size <= expected + expected ÷ 8 + rawlen ÷ 64
+        end
+        if keep
+            left -= 1
+        else
+            mode = PLAIN
+            size = encode!(packed, work, raw, PLAIN, elsize)
+            shuffled = encode!(other, work, raw, SHUFFLED, elsize)
+            if shuffled < size
+                mode, size = SHUFFLED, shuffled
+                packed, other = other, packed
+            end
+            if size > rawlen ÷ 2 && !hasrepeats(raw, seen, elsize)
+                # Several times faster than a search, so it may come out a little larger.
+                runs = encode!(other, work, raw, SHUFFLED_RUNS, elsize)
+                if runs <= size + size ÷ 8
+                    mode, size = SHUFFLED_RUNS, runs
+                    packed, other = other, packed
+                end
+            end
+            expected = size
+            left = CHOICE_SPAN - 1
+        end
+
+        if size == rawlen
+            append!(out, raw)
+            push!(c.masks, SKIP_SHUFFLE | SKIP_DEFLATE)
+        else
+            append!(out, view(packed, 1:size))
+            push!(c.masks, mode == PLAIN ? SKIP_SHUFFLE : 0)
+        end
+        push!(c.sizes, size)
+    end
+    length(out) + chunkindexsize(c) < length(data) || return data, CONTIGUOUS
+    return out, c
+end
+
+"Bytes in one node of the index: a prologue, then keys around and between the children."
+chunknodesize(c::Chunks) =
+    24 + 8 * CHUNK_FANOUT + (CHUNK_FANOUT + 1) * (8 + 8 * length(c.shape))
+
+function chunkindexsize(c::Chunks)
+    n = length(c.sizes)
+    nodes = 0
+    while true
+        n = cld(n, CHUNK_FANOUT)
+        nodes += n
+        n > 1 || break
+    end
+    return nodes * chunknodesize(c)
+end
+
+"""
+Append the key of chunk `i`, counting from 1. The key past the last chunk closes the index: it
+has no size, and lies beyond the last chunk in every dimension.
+"""
+function putchunkkey!(v::Vector{UInt8}, c::Chunks, i::Int)
+    nd = length(c.shape)
+    past = i > length(c.sizes)
+    nbytes = past ? 0 : c.sizes[i]
+    putuint!(v, nbytes, 4)
+    putuint!(v, past ? 0 : c.masks[i], 4)
+    # The last dimension of the grid varies fastest.
+    off = zeros(Int, nd)
+    left = min(i, length(c.sizes)) - 1
+    for k in (nd - 1):-1:1
+        left, step = divrem(left, cld(c.dims[k], c.shape[k]))
+        off[k] = step * c.shape[k]
+    end
+    for k in 1:nd
+        putuint!(v, past ? off[k] + c.shape[k] : off[k], 8)
+    end
+    return v
+end
+
+"""
+The version-1 B-tree that finds each chunk, for chunks stored from address `data` on. It is
+stored at address `at`, leaves first, so the root is its last node.
+"""
+function chunkindex(c::Chunks, data::Int, at::Int)
+    v = UInt8[]
+    sizehint!(v, chunkindexsize(c))
+    nodesize = chunknodesize(c)
+    n = length(c.sizes)
+    children = Vector{Int}(undef, n)          # addresses of the level below
+    addr = data
+    for i in 1:n
+        children[i] = addr
+        addr += c.sizes[i]
+    end
+    level = 0
+    span = 1                                  # chunks under one child
+    while true
+        base = at + length(v)
+        nnodes = cld(length(children), CHUNK_FANOUT)
+        for j in 1:nnodes
+            first = (j - 1) * CHUNK_FANOUT + 1
+            last = min(j * CHUNK_FANOUT, length(children))
+            stop = length(v) + nodesize
+            append!(v, codeunits("TREE"))
+            push!(v, 0x01, UInt8(level))      # node type 1, raw data chunks
+            putuint!(v, last - first + 1, 2)
+            putuint!(v, j == 1 ? UNDEF_ADDR : base + (j - 2) * nodesize, 8)
+            putuint!(v, j == nnodes ? UNDEF_ADDR : base + j * nodesize, 8)
+            for k in first:last
+                putchunkkey!(v, c, (k - 1) * span + 1)
+                putuint!(v, children[k], 8)
+            end
+            putchunkkey!(v, c, min(last * span, n) + 1)
+            while length(v) < stop
+                push!(v, 0x00)
+            end
+        end
+        nnodes == 1 && break
+        children = Int[base + (j - 1) * nodesize for j in 1:nnodes]
+        level += 1
+        span *= CHUNK_FANOUT
+    end
+    return v
+end
+
+"Bytes a dataset takes in the data part of the file, with its index if it has one."
+stored_size(n::MatNode) =
+    length(n.data) + (isempty(n.chunks.sizes) ? 0 : chunkindexsize(n.chunks))
+
+"Add a dataset of HDF5 dimensions `dims`, compressed if the writer compresses."
+function adddataset!(
+        w::MatWriter, parent::Int, name::String, datatype::Vector{UInt8}, elsize::Int,
+        dims::Vector{Int}, attrs::Vector{Vector{UInt8}}, data::Vector{UInt8},
+    )
+    chunks = CONTIGUOUS
+    if w.compress
+        data, chunks = deflated(data, dims, elsize)
+    end
+    return addnode!(
+        w, parent, datasetnode(name, datatype, dataspace_message(dims), attrs, data, chunks),
+    )
+end
+
 # ── the public interface ────────────────────────────────────────────────────
 
-"HDF5 stores dimensions in the reverse of MATLAB's order."
+"""
+HDF5 stores dimensions in the reverse of MATLAB's order. MATLAB has no array without dimensions,
+so one is 1x1, as a scalar is.
+"""
 hdf5dims(a::AbstractArray) = collect(reverse(size(a)))
+hdf5dims(::AbstractArray{<:Any, 0}) = [1, 1]
 
 rawbytes(a::Array{T}) where {T} = collect(reinterpret(UInt8, vec(a)))
 # Julia's Bool is already a byte holding 0 or 1, which is MATLAB's logical representation.
@@ -325,6 +676,9 @@ the type it is given, so the choice is made while the program is compiled.
 function addvalue!(
         w::MatWriter, parent::Int, name::String, a::Array{T, N},
     ) where {T <: Writable, N}
+    # Items of several number types have no one class, so they go in a cell.
+    isconcretetype(T) ||
+        return invoke(addvalue!, Tuple{MatWriter, Int, String, AbstractArray}, w, parent, name, a)
     # An array with no elements holds its own dimensions instead of its contents. A dataset
     # of 0 bytes is not a thing the HDF5 C library will open.
     isempty(a) && return addnode!(
@@ -333,10 +687,7 @@ function addvalue!(
     attrs = Vector{UInt8}[matlab_class_attribute(matlab_class(T))]
     T === Bool && push!(attrs, matlab_int_decode_attribute(1))
     dt = T === Bool ? datatype_message(UInt8) : datatype_message(T)
-    return addnode!(
-        w, parent,
-        datasetnode(name, dt, dataspace_message(hdf5dims(a)), attrs, rawbytes(a)),
-    )
+    return adddataset!(w, parent, name, dt, sizeof(T), hdf5dims(a), attrs, rawbytes(a))
 end
 
 # A MATLAB scalar is a 1x1 array, which is what MATLAB itself shows for one number.
@@ -348,12 +699,9 @@ function addtext!(w::MatWriter, parent::Int, name::String, units::Vector{UInt16}
     attrs = Vector{UInt8}[
         matlab_class_attribute("char"), matlab_int_decode_attribute(2),
     ]
-    return addnode!(
-        w, parent,
-        datasetnode(
-            name, datatype_message(UInt16), dataspace_message(dims),
-            attrs, collect(reinterpret(UInt8, units)),
-        ),
+    return adddataset!(
+        w, parent, name, datatype_message(UInt16), sizeof(UInt16), dims, attrs,
+        collect(reinterpret(UInt8, units)),
     )
 end
 
@@ -400,6 +748,8 @@ end
 
 "A named tuple becomes a MATLAB struct: a group with one member for each field."
 function addvalue!(w::MatWriter, parent::Int, name::String, nt::NamedTuple)
+    # MATLAB writes a struct with no fields as an empty array holding its size, 1x1.
+    isempty(nt) && return addnode!(w, parent, emptynode(name, "struct", [1, 1]))
     i = addnode!(w, parent, groupnode(name, Vector{UInt8}[matlab_class_attribute("struct")]))
     addfields!(w, i, nt)
     return i
@@ -413,9 +763,9 @@ file holds an object no reader can reach by name. MATLAB uses this name for the 
 """
 function refsgroup!(w::MatWriter)
     for c in w.nodes[ROOT].children
-        w.nodes[c].name == "#refs#" && return c
+        w.nodes[c].name == REFS && return c
     end
-    return addnode!(w, ROOT, groupnode("#refs#", Vector{UInt8}[]))
+    return linknode!(w, ROOT, groupnode(REFS, Vector{UInt8}[]))
 end
 
 """
@@ -460,6 +810,7 @@ function addcell!(w::MatWriter, parent::Int, name::String, dims::Vector{Int})
     node = MatNode(
         name, NODE_CELL, reference_datatype_message(), dataspace_message(dims),
         Vector{UInt8}[matlab_class_attribute("cell")], zeros(UInt8, 8 * prod(dims)), Int[],
+        CONTIGUOUS,
     )
     return addnode!(w, parent, node)
 end
@@ -476,7 +827,8 @@ Unlike a tuple, the type of each item is found only while the program runs, so t
 cannot be used inside a small compiled program.
 """
 function addvalue!(w::MatWriter, parent::Int, name::String, a::AbstractArray)
-    isempty(a) && return addnode!(w, parent, emptynode(name, "cell", collect(size(a))))
+    class = eltype(a) <: AbstractDict && eltype(a) !== Union{} ? "struct" : "cell"
+    isempty(a) && return addnode!(w, parent, emptynode(name, class, collect(size(a))))
     i = addcell!(w, parent, name, hdf5dims(a))
     refs = refsgroup!(w)
     # Column-major order is MATLAB's order, so the items go in as Julia iterates them.
@@ -503,6 +855,24 @@ function addvalue!(w::MatWriter, parent::Int, name::String, d::AbstractDict)
     return i
 end
 
+"Take out every node after the first `n`."
+function dropafter!(w::MatWriter, n::Int)
+    for i in 1:n
+        children = w.nodes[i].children
+        for c in children
+            c > n && delete!(w.taken, (i, w.nodes[c].name))
+        end
+        while !isempty(children) && last(children) > n
+            pop!(children)
+        end
+    end
+    for i in (n + 1):length(w.nodes), c in w.nodes[i].children
+        delete!(w.taken, (i, w.nodes[c].name))
+    end
+    resize!(w.nodes, n)
+    return w
+end
+
 """
     push!(w, name, value)
 
@@ -523,13 +893,22 @@ are what MAT.jl and [`matread`](@ref) return, and they cannot be used inside a s
 compiled program.
 
 A name starting with `#` stops with an error. MATLAB keeps those for itself, and a reader
-takes them for the contents of cells or the object tables rather than for a variable.
+takes them for the contents of cells or the object tables rather than for a variable. So does any other
+name that is not a letter, then letters, digits and underscores. The name of a struct field may
+also start with an underscore. If `value` cannot be written, `w` is left as it was.
 """
 function Base.push!(w::MatWriter, name::String, value)
     startswith(name, "#") && error(
         "\"", name, "\" cannot be a variable name: MATLAB keeps the names starting with \"#\"",
     )
-    addvalue!(w, ROOT, name, value)
+    n = length(w.nodes)
+    try
+        addvalue!(w, ROOT, name, value)
+    catch
+        # The items added before the one that failed would leave a cell or struct half written.
+        dropafter!(w, n)
+        rethrow()
+    end
     return w
 end
 
@@ -550,7 +929,8 @@ matwrite(
 )
 ```
 
-MATLAB reads the result. It is not compressed, so it is larger than a file MATLAB writes.
+MATLAB reads the result. Large arrays are compressed when that makes them smaller. To turn that
+off, build the file with [`MatWriter`](@ref)`(compress = false)`.
 """
 function matwrite(path::String, w::MatWriter)
     isempty(w.nodes[ROOT].children) && error("nothing to write")
@@ -575,7 +955,7 @@ function matwrite(path::String, w::MatWriter)
     for i in 1:nnodes
         w.nodes[i].kind == NODE_GROUP && continue
         data_offs[i] = off
-        off += length(w.nodes[i].data)
+        off += stored_size(w.nodes[i])
     end
     eof = off
 
@@ -622,10 +1002,34 @@ function matwrite(path::String, w::MatWriter)
     end
     for i in 1:nnodes
         w.nodes[i].kind == NODE_GROUP && continue
-        append!(out, w.nodes[i].data)
+        n = w.nodes[i]
+        append!(out, n.data)
+        isempty(n.chunks.sizes) && continue
+        addr = data_offs[i] - sb_off
+        append!(out, chunkindex(n.chunks, addr, addr + length(n.data)))
     end
     length(out) == eof || error("wrote ", length(out), " bytes, expected ", eof)
 
+    isfile(path) || return writebytes(path, out)
+
+    # A file that is still open for reading is mapped into memory, so its bytes must not change
+    # under the reader. The new file takes over the name only once it is whole, which also keeps
+    # the old one if the disk fills up. Opening the old one first refuses a read-only file.
+    old = realpath(path)
+    close(open(old, "r+"))
+    new = tempname(dirname(old); cleanup = false)
+    try
+        writebytes(new, out)
+        chmod(new, filemode(old) & 0o7777)
+        Base.rename(new, old)
+    catch
+        rm(new; force = true)
+        rethrow()
+    end
+    return path
+end
+
+function writebytes(path::String, out::Vector{UInt8})
     # Not the `open(f, path, mode) do` form: it splats its arguments through
     # `Core._apply_iterate`, which is not statically resolvable.
     io = open(path, "w")

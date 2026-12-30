@@ -17,7 +17,7 @@ Mate73JLD2Ext = "JLD2"
 Mate73MATExt = "MAT"
 
 [compat]
-ChunkCodecLibZlib = "1"
+ChunkCodecLibZlib = "1.1"
 Dates = "1"
 JLD2 = "0.6"
 MAT = "0.12"

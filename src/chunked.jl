@@ -15,8 +15,11 @@ function chunkrefs(f::H5File, btree::Int, ndl::Int)
     buf = f.buf
     refs = ChunkRef[]
     todo = Int[btree]
+    visits = 0
     keysz = 8 + ndl * 8
     while !isempty(todo)
+        visits += 1
+        checkvisits(visits, buf)
         node = foff(f, pop!(todo))
         (buf[node + 1] == 0x54 && buf[node + 2] == 0x52) || error("expected a TREE node") # noidiom
         buf[node + 5] == 0x01 || error("expected a chunk B-tree, not a group B-tree") # noidiom
@@ -104,6 +107,16 @@ function decodechunk(f::H5File, oi::ObjInfo, ref::ChunkRef, rawlen::Int)
 end
 
 """
+Set every element, for a dataset with chunks that were never written. MATLAB leaves such chunks
+in an array grown through `matfile`, and reads them as zeros.
+"""
+function fillholes!(out::Array, oi::ObjInfo)
+    oi.fill_nonzero && error("parts of this variable were never written, and stand for a value other than zero")
+    return fill!(out, zero(eltype(out)))
+end
+fillholes!(::Array{MatRef}, ::ObjInfo) = error("some items of this cell array have never been written")
+
+"""
 Fill `out` from chunked storage. `out` is indexed in HDF5's own element order, the same
 order the contiguous path uses, so the MATLAB array comes out without a transpose.
 """
@@ -125,41 +138,53 @@ function readchunked!(out::Array{T, N}, f::H5File, oi::ObjInfo) where {T, N}
     end
     cn = b                       # elements in a whole chunk
     rawlen = cn * sz
+    rowlen = iszero(nd) ? 1 : oi.chunk_dims[nd]
 
-    # Every element must come from some chunk. A dataset whose chunks do not cover it leaves
-    # holes, and an uninitialised hole reads as whatever the heap held.
-    covered = 0
-
-    for ref in chunkrefs(f, oi.chunk_btree, oi.chunk_ndl)
+    # Every element must come from some chunk or be filled. An uninitialised hole reads as
+    # whatever the heap held.
+    refs = oi.chunk_btree < 0 ? ChunkRef[] : chunkrefs(f, oi.chunk_btree, oi.chunk_ndl)
+    whole = 1
+    for k in 1:nd
+        whole *= cld(oi.dims[k], oi.chunk_dims[k])
+    end
+    arrived = falses(whole)
+    for ref in refs
+        i = 0
+        inside = true
         for k in 1:nd
             # A chunk starts on a multiple of the chunk shape. Without this the index
             # arithmetic below can land outside the array.
             (ref.off[k] >= 0 && iszero(mod(ref.off[k], oi.chunk_dims[k]))) ||
                 error("a chunk starts at ", ref.off[k], ", which is not a chunk boundary")
+            inside &= ref.off[k] < oi.dims[k]
+            i = i * cld(oi.dims[k], oi.chunk_dims[k]) + ref.off[k] ÷ oi.chunk_dims[k]
         end
+        inside || continue
+        arrived[i + 1] && error("this file is damaged: two chunks of a variable are for the same place")
+        arrived[i + 1] = true
+    end
+    all(arrived) || fillholes!(out, oi)
+
+    for ref in refs
         bytes = decodechunk(f, oi, ref, rawlen)
         length(bytes) >= rawlen || error("decoded chunk is shorter than the chunk extent")
-        for li in 0:(cn - 1)
-            # A chunk at the edge of the dataset is stored whole and padded; the elements
-            # past the dataset extent are discarded here rather than written out of range.
-            gidx = 0
-            inbounds = true
-            for k in 1:nd
-                gk = ref.off[k] + (li ÷ cstride[k]) % oi.chunk_dims[k]
-                if gk >= oi.dims[k]
-                    inbounds = false
-                    break
-                end
+        # Elements along the last dimension are next to each other in the chunk and in the
+        # array, so they are copied a run at a time. A chunk at the edge of the dataset is
+        # stored whole and padded; what lies past the dataset extent is left out.
+        run = iszero(nd) ? 1 : min(oi.chunk_dims[nd], oi.dims[nd] - ref.off[nd])
+        for row in 0:rowlen:(cn - 1)
+            gidx = iszero(nd) ? 0 : ref.off[nd]
+            inside = run > 0
+            for k in 1:(nd - 1)
+                gk = ref.off[k] + (row ÷ cstride[k]) % oi.chunk_dims[k]
+                inside &= gk < oi.dims[k]
                 gidx += gk * dstride[k]
             end
-            inbounds || continue
-            out[gidx + 1] = readelem(T, bytes, li * sz)
-            covered += 1
+            inside || continue
+            for i in 0:(run - 1)
+                out[gidx + i + 1] = readelem(T, bytes, (row + i) * sz)
+            end
         end
     end
-    covered == length(out) || error(
-        "the chunks of this variable cover ", covered, " of its ", length(out),
-        " elements; the rest have never been written",
-    )
     return out
 end

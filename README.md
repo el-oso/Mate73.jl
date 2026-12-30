@@ -223,6 +223,8 @@ When you give the type, the package does 3 checks against the file:
 2. the width in bytes
 3. the sign, for whole numbers
 
+An empty array has no numbers to check, so its MATLAB class is compared with the type instead.
+
 If a check fails, the package stops with an error. It does not read the bytes as the wrong
 type.
 
@@ -399,13 +401,18 @@ v = @matload "out.mat" begin
 end
 ```
 
-The package does not compress. Files are therefore larger than the files MATLAB writes.
+Large arrays are compressed when that makes them smaller. To write larger files faster, use
+`MatWriter(compress = false)`.
+
+A name must be a letter, then letters, digits and underscores. A field name may also start with an
+underscore. Any other name stops with an error.
 
 ### Writing back what you read
 
 **A `Dict` becomes a struct. Any other array, such as `Array{Any}`, becomes a cell array of
-the same shape.** These are what `matread(path)` and MAT.jl give back, so a whole file read
-either way can be written again:
+the same shape.** These are what `matread(path)` and MAT.jl give back, so a file read either way
+can be written again, unless it holds something from the table above that is not written, such as
+complex numbers or a `datetime`:
 
 ```julia
 matwrite("copy.mat", matread("original.mat"))
@@ -489,7 +496,6 @@ one here.
 - **Writing struct arrays, tables and objects as themselves.** They are written in the simpler
   form above, so MATLAB reads a cell array or a struct in their place.
 - **Writing sparse arrays as sparse.** A sparse array is written as a full one.
-- **Compression on write.** Every array goes in one block, so files are larger than MATLAB's.
 - **The row names of a table.** Only the columns are read.
 - **The value a class gives a property in its own definition.** An object that never set the
   property lists no property at all.
@@ -497,8 +503,8 @@ one here.
   code.
 
 The package reads the shapes MATLAB writes. HDF5 that MATLAB would never write stops with an
-error: fractal heap groups, superblock versions 1 and 3, data layout version 4, shared header
-messages, and filters other than deflate and shuffle.
+error: superblock version 1, data layout versions from 4 on, shared header messages, and filters
+other than deflate and shuffle.
 
 MATLAB keeps 2 names for itself, `#refs#` and `#subsystem#`. They hold the contents of cells
 and the object tables, so they are parts of other variables rather than variables of their
@@ -514,8 +520,12 @@ The tests use MAT.jl. That package reads through the HDF5 C library. It shares n
 this one. The test files come from MATLAB itself.
 
 Files that this package writes are read back through the same C library. That library checks
-the internal totals in the file. A bad file fails there. A file cannot pass by being wrong in
-the same way twice.
+the internal totals in the file. It does not check the label MATLAB looks for in front, so it
+can read a file that MATLAB refuses.
+
+MATLAB itself therefore reads a written file too, in the build service, and compares every
+value. It then saves the same values, and this package must read that file the same way. The
+scripts are in `matlab/`.
 
 ## How this package was written
 

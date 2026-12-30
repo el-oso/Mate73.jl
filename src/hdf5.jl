@@ -3,8 +3,8 @@
 #
 # MATLAB writes superblock version 0, version-1 object headers and old-style groups (a local
 # heap of names indexed by a version-1 B-tree). HDF5.jl, MAT.jl and `matwrite` here write
-# superblock version 2, version-2 object headers and compact groups made of link messages.
-# Both are read.
+# superblock version 2, version-2 object headers and groups made of link messages, which the
+# first two move into a fractal heap past 8 members (see dense.jl). Both are read.
 #
 # Everything is written to stay statically resolvable under `juliac --trim=safe`: concrete
 # field types, no closures over loop-mutated locals, no runtime-constructed types.
@@ -79,6 +79,9 @@ struct ObjInfo
     # A link-info message marks a group whether or not it holds any links, which is the only
     # thing that says an empty compact group is a group.
     linkinfo::Bool
+    # Where the links are when a group has too many to carry them itself; -1 otherwise.
+    link_heap::Int
+    link_btree::Int
     layout::Int
     data_off::Int    # 0-based file offset of the raw data, -1 if unallocated
     data_size::Int   # bytes
@@ -88,10 +91,11 @@ struct ObjInfo
     dt_size::Int     # bytes per element
     dt_signed::Bool  # meaningful only for DT_FIXED
     dt_bigendian::Bool
-    # The two halves of a complex number, which a compound datatype describes. 0 when the
-    # datatype is not compound, or when its members were not read.
+    # The two halves of a complex number, which a compound datatype describes. -1 and 0
+    # when the datatype is not compound, or when its members were not read.
     dt_member_class::Int
     dt_member_size::Int
+    fill_nonzero::Bool   # elements never written read as something other than zero
     # Chunked storage. `chunk_ndl` counts the dimensions as stored, which is the dataspace
     # rank plus one: HDF5 appends the element size as a trailing chunk dimension.
     chunk_btree::Int
@@ -116,6 +120,8 @@ mutable struct ObjAcc
     stab_heap::Int
     links::Vector{Link}
     linkinfo::Bool
+    link_heap::Int
+    link_btree::Int
     layout::Int
     data_off::Int
     data_size::Int
@@ -127,6 +133,7 @@ mutable struct ObjAcc
     dt_bigendian::Bool
     dt_member_class::Int
     dt_member_size::Int
+    fill_nonzero::Bool
     chunk_btree::Int
     chunk_ndl::Int
     chunk_dims::NTuple{MAXRANK + 1, Int}
@@ -142,8 +149,8 @@ mutable struct ObjAcc
 end
 
 ObjAcc() = ObjAcc(
-    -1, -1, Link[], false, LAYOUT_NONE, -1, 0, 0, (0, 0, 0, 0, 0, 0, 0, 0),
-    -1, 0, false, false, 0, 0, -1, 0, (0, 0, 0, 0, 0, 0, 0, 0, 0),
+    -1, -1, Link[], false, -1, -1, LAYOUT_NONE, -1, 0, 0, (0, 0, 0, 0, 0, 0, 0, 0),
+    -1, 0, false, false, -1, 0, false, -1, 0, (0, 0, 0, 0, 0, 0, 0, 0, 0),
     0, (0, 0, 0, 0), (0, 0, 0, 0), "", 0, false, -1, 0, Int[],
 )
 
@@ -159,10 +166,11 @@ function ObjInfo(a::ObjAcc)
         data_size = n * a.dt_size
     end
     return ObjInfo(
-        a.stab_btree, a.stab_heap, a.links, a.linkinfo, a.layout, a.data_off, data_size,
+        a.stab_btree, a.stab_heap, a.links, a.linkinfo,
+        a.link_heap, a.link_btree, a.layout, a.data_off, data_size,
         a.nd, a.dims,
         a.dt_class, a.dt_size, a.dt_signed, a.dt_bigendian,
-        a.dt_member_class, a.dt_member_size,
+        a.dt_member_class, a.dt_member_size, a.fill_nonzero,
         a.chunk_btree, a.chunk_ndl, a.chunk_dims, a.nfilters, a.filter_ids, a.filter_cd1,
         a.mclass, a.int_decode, a.mempty, a.msparse, a.mobject,
     )
@@ -221,6 +229,7 @@ function open_h5(path::String)
         lsize = Int(buf[sb + 15])
         p = sb + 24                   # past prefix, K values and consistency flags
         baseaddr = Int(readuint(buf, p, osize))
+        checklength(buf, readaddr(buf, p + 2 * osize, osize))
         # base, free-space, end-of-file and driver-info addresses, then the root symbol
         # table entry, whose object header address follows its link-name offset.
         root = readaddr(buf, p + 4 * osize + osize, osize)
@@ -238,9 +247,21 @@ function open_h5(path::String)
         baseaddr == sb || error(
             "the superblock sits at ", sb, " but the file says its base address is ", baseaddr,
         )
+        checklength(buf, readaddr(buf, p + 2 * osize, osize))
         return H5File(buf, sb, osize, lsize, baseaddr, root)
     end
     return error("unsupported superblock version ", version)
+end
+
+@inline"""
+Error when the file is shorter than its superblock says, so that a cut file is called one
+wherever the cut is. `stop` is the end-of-file address, which counts from the start of the file.
+"""
+function checklength(buf::Vector{UInt8}, stop::Int)
+    stop <= length(buf) || error(
+        "this file is cut short: it holds ", length(buf), " of its ", stop, " bytes",
+    )
+    return nothing
 end
 
 @inline foff(f::H5File, addr::Int) = f.baseaddr + addr
@@ -332,6 +353,14 @@ function readlink(f::H5File, d::Int)
     return (name, readaddr(buf, p, f.osize))
 end
 
+"True when any of the `n` bytes at `off` is not zero."
+function anynonzero(buf::Vector{UInt8}, off::Int, n::Int)
+    for i in 1:n
+        iszero(buf[off + i]) || return true
+    end
+    return false
+end
+
 "Decode one object-header message into `a`. Shared by both object header versions."
 function handle_message!(a::ObjAcc, f::H5File, mtype::Int, d::Int)
     buf = f.buf
@@ -357,16 +386,19 @@ function handle_message!(a::ObjAcc, f::H5File, mtype::Int, d::Int)
         a.dt_size = Int(readuint(buf, d + 4, 4))
         # Bit 0 of the class bit field is the byte order of a number.
         a.dt_bigendian = !iszero(buf[d + 2] & 0x01)
-        if a.dt_class == DT_COMPOUND && isone(buf[d + 1] >> 4)
+        cv = Int(buf[d + 1] >> 4)
+        if a.dt_class == DT_COMPOUND && (cv == 1 || cv >= 3)
             # A complex number is a compound of 2 members. The first one says what the halves
             # are, which is the only thing that separates a complex double from a pair of
-            # 8-byte integers. A version 1 member is a name padded to 8 bytes, then 32 bytes
-            # of shape, then the member's own datatype message.
+            # 8-byte integers. A member is a name, its place in the compound, then its own
+            # datatype message. Version 1, which MATLAB writes, pads the name to 8 bytes and
+            # has 32 bytes of place and shape. Versions from 3 on pad nothing, and store the place in
+            # as few bytes as the size of the compound needs.
             n = 0
             while d + 9 + n <= length(buf) && !iszero(buf[d + 9 + n])
                 n += 1
             end
-            m = d + 8 + 8 * div(n + 8, 8) + 32
+            m = d + 8 + (cv == 1 ? 8 * div(n + 8, 8) + 32 : n + 1 + countwidth(a.dt_size))
             if m + 8 <= length(buf)
                 a.dt_member_class = Int(buf[m + 1] & 0x0f)
                 a.dt_member_size = Int(readuint(buf, m + 4, 4))
@@ -375,6 +407,17 @@ function handle_message!(a::ObjAcc, f::H5File, mtype::Int, d::Int)
         end
     elseif mtype == 2                    # link info
         a.linkinfo = true
+        p = d + 2 + (iszero(buf[d + 2] & 0x01) ? 0 : 8)   # past the highest creation index
+        a.link_heap = readaddr(buf, p, f.osize)
+        a.link_btree = readaddr(buf, p + f.osize, f.osize)
+    elseif mtype == 4                    # fill value, old form: a size, then the value
+        a.fill_nonzero = anynonzero(buf, d + 4, Int(readuint(buf, d, 4)))
+    elseif mtype == 5                    # fill value
+        # Version 3 packs into flags what versions 1 and 2 keep in a byte each.
+        v3 = buf[d + 1] == 0x03
+        defined = v3 ? !iszero(buf[d + 2] & 0x20) : !iszero(buf[d + 4])
+        q = d + (v3 ? 2 : 4)
+        a.fill_nonzero = defined && anynonzero(buf, q + 4, Int(readuint(buf, q, 4)))
     elseif mtype == 6                    # link
         name, addr = readlink(f, d)
         addr >= 0 && push!(a.links, (name, addr))
@@ -538,6 +581,7 @@ function scan_v2!(a::ObjAcc, f::H5File, o::Int)
     push!(a.blocks, chunklen)
     bi = 1
     while bi <= length(a.blocks)
+        checkvisits(bi, buf)
         q = a.blocks[bi]
         stop = q + a.blocks[bi + 1]
         bi += 2
@@ -551,12 +595,12 @@ function scan_v2!(a::ObjAcc, f::H5File, o::Int)
             stop -= 4
         end
         checkblock(buf, cstart, stop, "an object header")
-        while q + 4 <= stop
+        # Fewer bytes than a message header takes are a gap before the checksum. An empty
+        # message, left where one was deleted, is not a gap: others may follow it.
+        while q + 4 + (ordered ? 2 : 0) <= stop
             mtype = Int(buf[q + 1])
             msize = Int(readuint(buf, q + 1, 2))
             d = q + 4 + (ordered ? 2 : 0)
-            # A run of zero bytes is the gap HDF5 leaves before the block's checksum.
-            iszero(mtype) && iszero(msize) && break
             iszero(buf[q + 4] & 0x02) ||
                 error("this file shares an object header message, which is not read")
             handle_message!(a, f, mtype, d)
@@ -595,11 +639,21 @@ function heapname(f::H5File, heap::Int, nameoff::Int)
     return String(buf[(s + 1):e])
 end
 
+"""
+Error once more parts of a structure were visited than the file has room for. Only a damaged
+file, where a part leads back to itself, gets there.
+"""
+checkvisits(n::Int, buf::Vector{UInt8}) =
+    n <= length(buf) ÷ 8 || error("this file is damaged: one of its structures leads back to itself")
+
 "Walk a group's version-1 B-tree, appending every symbol table entry it reaches."
 function walk_group!(names::Vector{String}, addrs::Vector{Int}, f::H5File, btree::Int, heap::Int)
     buf = f.buf
     todo = Int[btree]
+    visits = 0
     while !isempty(todo)
+        visits += 1
+        checkvisits(visits, buf)
         node = foff(f, pop!(todo))
         (buf[node + 1] == 0x54 && buf[node + 2] == 0x52) || error("expected a TREE node") # noidiom
         # Node type 0 indexes a group's names; type 1 indexes the chunks of a dataset.
@@ -607,6 +661,7 @@ function walk_group!(names::Vector{String}, addrs::Vector{Int}, f::H5File, btree
         level = Int(buf[node + 6])
         nused = Int(readuint(buf, node + 6, 2))
         p = node + 8 + 2 * f.osize
+        kids = length(todo)
         for i in 1:nused
             child = readaddr(buf, p + f.lsize, f.osize)   # keys and children alternate
             p += f.lsize + f.osize
@@ -625,19 +680,23 @@ function walk_group!(names::Vector{String}, addrs::Vector{Int}, f::H5File, btree
                 end
             end
         end
+        # The last one pushed is taken next, and the names are in order from the first on.
+        reverse!(todo, kids + 1)
     end
     return nothing
 end
 
 """
 The members of the group whose header `oi` describes. An old-style group indexes its names
-through a local heap and a B-tree; a compact group carries them directly as link messages.
+through a local heap and a B-tree; a compact group carries them directly as link messages, and a dense one keeps those in a heap.
 """
 function groupentries(f::H5File, oi::ObjInfo)
     names = String[]
     addrs = Int[]
     if oi.stab_btree >= 0
         walk_group!(names, addrs, f, oi.stab_btree, oi.stab_heap)
+    elseif oi.link_heap >= 0
+        denselinks!(names, addrs, f, oi.link_heap, oi.link_btree)
     else
         for (name, addr) in oi.links
             push!(names, name)
