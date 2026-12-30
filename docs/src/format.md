@@ -21,7 +21,7 @@ back.
 | empty arrays | the shape stays, so a `0x3` stays `0x3` | yes |
 | `cell` | `Array{MatRef,N}`, one mark for each item | yes, from a `Tuple` or an `Array{Any,N}` |
 | `struct` | fields by path; `matkeys` gives the names | yes, from a `NamedTuple` or a `Dict` |
-| complex numbers | `Array{Complex{T},N}` | no |
+| complex numbers | `Array{Complex{T},N}` | yes |
 | `char`, any shape | `Array{Char,N}`, as 16-bit units | yes |
 | struct arrays | each field is an `Array{MatRef,N}` | as a cell array of structs |
 | `datetime` | `Array{DateTime,N}` | no |
@@ -294,8 +294,8 @@ underscore. Any other name stops with an error.
 
 **A `Dict` becomes a struct. Any other array, such as `Array{Any}`, becomes a cell array of
 the same shape.** These are what `matread(path)` and MAT.jl give back, so a file read either way
-can be written again, unless it holds something from the table above that is not written, such as
-complex numbers or a `datetime`:
+can be written again, unless it holds something from the table above that is not written, such as a
+`datetime`:
 
 ```julia
 matwrite("copy.mat", matread("original.mat"))
@@ -340,22 +340,18 @@ jldopen(f -> matwrite("data.mat", f), "data.jld2")
 | anything `matwrite` takes | the same as `matwrite` |
 
 The Julia type of a struct is lost; only its fields are written. A value with no MATLAB form,
-such as `nothing` or a complex number, stops with an error that says where it is, as in
-`cannot write cfg.z(1): ComplexF64 has no MATLAB form`, rather than being left out.
+such as `nothing` or an `Int128`, stops with an error that says where it is, as in
+`cannot write cfg.z(1): Int128 has no MATLAB form`, rather than being left out.
 
 ## Where the package stops
 
-**Read this part first: two limits give you an answer that is not the one you asked for.**
+**Read this part first: two limits can give you an answer that is not the one you expect.**
 
 Everything else on this page either works or stops with an error. These 2 do neither.
 
-**The order of struct fields, when reading.** `matkeys` gives the names in the order the file holds
-them. MATLAB may show them in another order. Every name is right and every value is right. Only the
-order can differ. MATLAB keeps its own order in a note named `MATLAB_fields`, which sits in a
-part of the file this package does not read.
-
-A struct this package writes keeps its order in MATLAB, up to 4000 fields. Past that, MATLAB lists
-them alphabetically.
+**The order of more than 4000 struct fields.** A struct keeps the order of its fields, both when
+written and when read. One with more than 4000 fields is written without it, so MATLAB lists them
+alphabetically.
 
 **Arrays of objects.** One variable can stand for many objects. This package uses the first
 one. `matobjectclass`, `matkeys` and every property path describe that first object, and say
@@ -388,7 +384,7 @@ MATLAB stored.
 
 Nothing here is a decision against the feature. It is work not done.
 
-- **Writing** complex numbers, `datetime`, `string` or `categorical`. All of these read.
+- **Writing** `datetime`, `string` or `categorical`. All of these read.
 - **Writing struct arrays, tables and objects as themselves.** They are written in the simpler
   form above, so MATLAB reads a cell array or a struct in their place.
 - **Writing sparse arrays as sparse.** A sparse array is written as a full one.
@@ -408,7 +404,8 @@ The package reads the shapes MATLAB writes. Another tool can write HDF5 that MAT
 would, and those stop with an error: superblock version 1, data layout versions from 4 on, shared
 header messages, and filters other than deflate and shuffle.
 
-Two limits are fixed in the code: 8 dimensions for one array, and 4 filters for one array.
+Two limits are fixed in the code: 32 dimensions for one array, which is also HDF5's own, and 4
+filters for one array.
 MATLAB stays far below both.
 
 MATLAB keeps 2 names for itself, `#refs#` and `#subsystem#`. They hold the contents of cells

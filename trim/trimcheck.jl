@@ -123,6 +123,7 @@ using TrimCheck
         Mate73.matread(Mate73.MatFile, String, Type{Matrix{UInt8}}),
         Mate73.matread(Mate73.MatFile, String, Type{Matrix{Bool}}),
         Mate73.matread(Mate73.MatFile, String, Type{Matrix{ComplexF64}}),
+        Mate73.matread(Mate73.MatFile, String, Type{Array{Float64, 10}}),
         Mate73.matread(Mate73.MatFile, String, Type{String}),
         Mate73.matread(Mate73.MatFile, String, Type{Matrix{Mate73.DateTime}}),
         Mate73.matread(Mate73.MatFile, String, Type{Matrix{String}}),
@@ -140,6 +141,7 @@ using TrimCheck
         Mate73.matobjectclass(Mate73.MatFile, String),
         Base.push!(Mate73.MatWriter, String, Matrix{Float64}),
         Base.push!(Mate73.MatWriter, String, Matrix{Bool}),
+        Base.push!(Mate73.MatWriter, String, Matrix{ComplexF64}),
         Base.push!(Mate73.MatWriter, String, Float64),
         Base.push!(Mate73.MatWriter, String, String),
         # A struct and a cell, each holding the other, so the nesting is verified too.

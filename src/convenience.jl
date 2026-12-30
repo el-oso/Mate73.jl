@@ -27,27 +27,28 @@ function classelementtype(c::MatClass)
     return Float64
 end
 
+"The Julia type of a number as HDF5 describes it, or `Nothing` for anything else."
+function numbertype(class::Int, size::Int, signed::Bool)
+    if class == DT_FLOAT
+        size == 8 && return Float64
+        size == 4 && return Float32
+    elseif class == DT_FIXED
+        size == 1 && return signed ? Int8 : UInt8
+        size == 2 && return signed ? Int16 : UInt16
+        size == 4 && return signed ? Int32 : UInt32
+        size == 8 && return signed ? Int64 : UInt64
+    end
+    return Nothing
+end
+
 "Work out the Julia element type of a dataset from the notes beside it."
 function elementtype(oi::ObjInfo, name::String)
     oi.int_decode == 1 && return Bool
-    if oi.dt_class == DT_FLOAT
-        oi.dt_size == 8 && return Float64
-        oi.dt_size == 4 && return Float32
-    elseif oi.dt_class == DT_FIXED
-        if oi.dt_signed
-            oi.dt_size == 1 && return Int8
-            oi.dt_size == 2 && return Int16
-            oi.dt_size == 4 && return Int32
-            oi.dt_size == 8 && return Int64
-        else
-            oi.dt_size == 1 && return UInt8
-            oi.dt_size == 2 && return UInt16
-            oi.dt_size == 4 && return UInt32
-            oi.dt_size == 8 && return UInt64
-        end
-    elseif oi.dt_class == DT_COMPOUND
-        oi.dt_size == 16 && return ComplexF64
-        oi.dt_size == 8 && return ComplexF32
+    plain = numbertype(oi.dt_class, oi.dt_size, oi.dt_signed)
+    plain === Nothing || return plain
+    if oi.dt_class == DT_COMPOUND
+        half = numbertype(oi.dt_member_class, oi.dt_member_size, oi.dt_signed)
+        half === Nothing || return Complex{half}
     elseif oi.dt_class == DT_REFERENCE
         return MatRef
     end
@@ -91,7 +92,8 @@ function readrank(f::MatFile, key, ::Type{T}, n::Int) where {T}
     n == 5 && return matread(f, key, Array{T, 5})
     n == 6 && return matread(f, key, Array{T, 6})
     n == 7 && return matread(f, key, Array{T, 7})
-    return matread(f, key, Array{T, 8})
+    # Higher ranks are compiled only when a file has one.
+    return matread(f, key, Array{T, n})
 end
 
 """
@@ -102,7 +104,7 @@ Read a variable and give back whatever it holds. This works out the type from th
 ```julia
 f = matopen("results.mat")
 A = matread(f, "A")          # a Matrix{Float64}
-s = matread(f, "s")          # a Dict, for a struct
+s = matread(f, "s")          # an OrderedDict, for a struct
 ```
 
 The result type is not fixed, so **this cannot be used inside a small compiled program**. Give
@@ -117,9 +119,9 @@ What you get:
 | text of one row | a `String` |
 | text of any other shape | an `Array{Char}` |
 | a cell array | an `Array{Any}`, with each item read |
-| a struct | a `Dict{String,Any}` |
-| an empty struct array | an empty `Array{Dict{String,Any}}` |
-| an object | a `Dict{String,Any}` of its properties |
+| a struct | an `OrderedDict{String,Any}` |
+| an empty struct array | an empty `Array{OrderedDict{String,Any}}` |
+| an object | an `OrderedDict{String,Any}` of its properties |
 | `datetime` | an `Array{DateTime}` |
 | `string`, `categorical` | an `Array{String}` |
 | `table` | a `NamedTuple` of columns |
@@ -145,7 +147,7 @@ function matread(f::MatFile, key)
         elseif class == TABLE_CLASS
             return readtable(f, oi)
         end
-        out = Dict{String, Any}()
+        out = OrderedDict{String, Any}()
         for prop in objectkeys(f, oi)
             out[prop] = matread(f, MatRef(objectproperty(f, oi, prop)))
         end
@@ -153,8 +155,8 @@ function matread(f::MatFile, key)
     end
     if isgroup(oi)
         oi.msparse < 0 || error("variable \"", name, "\" is sparse, which is not read")
-        out = Dict{String, Any}()
-        names, addrs = groupentries(f.h5, oi)
+        out = OrderedDict{String, Any}()
+        names, addrs = orderedentries(f.h5, oi)
         for i in eachindex(names)
             out[names[i]] = matread(f, MatRef(addrs[i]))
         end
@@ -166,7 +168,7 @@ function matread(f::MatFile, key)
     if oi.mempty
         dims = matsize(f.h5, oi)
         # A struct with no fields is stored as an empty 1x1, which has no elements to read.
-        (classof(oi.mclass) == MAT_STRUCT && prod(dims) == 1) && return Dict{String, Any}()
+        (classof(oi.mclass) == MAT_STRUCT && prod(dims) == 1) && return OrderedDict{String, Any}()
         # An empty cell holds no items, so it has no element type to read; it is an `Array{Any}`
         # as any other cell is.
         class = classof(oi.mclass)
@@ -176,7 +178,7 @@ function matread(f::MatFile, key)
         )
         prod(dims) == 0 || error("variable \"", name, "\" is marked empty, but its dimensions are not")
         class == MAT_CELL && return Array{Any}(undef, dims...)
-        class == MAT_STRUCT && return Array{Dict{String, Any}}(undef, dims...)
+        class == MAT_STRUCT && return Array{OrderedDict{String, Any}}(undef, dims...)
         (class == MAT_CHAR && length(dims) == 2 && dims[1] <= 1 && iszero(dims[2])) && return ""
         return readrank(f, key, classelementtype(classof(oi.mclass)), length(dims))
     end
@@ -196,7 +198,7 @@ function matread(f::MatFile, key)
 end
 
 """
-    matread(path) -> Dict{String,Any}
+    matread(path) -> OrderedDict{String,Any}
 
 Open a file and read every variable in it.
 
@@ -211,7 +213,7 @@ The two names MATLAB uses for itself, `#refs#` and `#subsystem#`, are left out.
 """
 function matread(path::String)
     f = matopen(path)
-    out = Dict{String, Any}()
+    out = OrderedDict{String, Any}()
     for name in keys(f)
         out[name] = matread(f, name)
     end

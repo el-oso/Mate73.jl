@@ -49,7 +49,7 @@ struct McosState
     tables::McosTables
 end
 
-@inline mcosword(blob::Vector{UInt8}, i::Int) = Int(readuint(blob, 4i, 4))
+@inline mcosword(blob::Vector{UInt8}, i::Int) = readint(blob, 4i, 4)
 
 "Names are NUL-terminated and run from the end of the header to the first region."
 function mcos_names(blob::Vector{UInt8}, first_region::Int, count::Int)
@@ -191,7 +191,13 @@ end
 
 "The subsystem, parsed on first use."
 function mcos(f)
-    isempty(f.mcos) && push!(f.mcos, readmcos(f))
+    if isempty(f.mcos)
+        try
+            push!(f.mcos, readmcos(f))
+        catch e
+            damaged(e)
+        end
+    end
     return f.mcos[1]
 end
 
@@ -204,6 +210,7 @@ function mcos_classname(t::McosTables, classid::Int)
     name = atid(t.class_name, classid)
     iszero(name) && return ""
     ns = atid(t.class_namespace, classid)
+    max(name, ns) <= length(t.names) || error("this file is damaged: the name of a class is missing")
     return iszero(ns) ? t.names[name] : string(t.names[ns], ".", t.names[name])
 end
 
@@ -220,9 +227,11 @@ function mcos_objectids(v::Vector{UInt32})
     length(v) >= 3 || return Int[]
     v[1] == MCOS_IDENTIFIER || return Int[]
     nd = Int(v[2])
+    nd <= length(v) - 3 || return Int[]
     n = 1
     for k in 1:nd
         n *= Int(v[2 + k])
+        n < length(v) || return Int[]
     end
     first = 3 + nd
     last = first + n - 1

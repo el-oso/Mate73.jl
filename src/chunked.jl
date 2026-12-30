@@ -24,14 +24,14 @@ function chunkrefs(f::H5File, btree::Int, ndl::Int)
         (buf[node + 1] == 0x54 && buf[node + 2] == 0x52) || error("expected a TREE node") # noidiom
         buf[node + 5] == 0x01 || error("expected a chunk B-tree, not a group B-tree") # noidiom
         level = Int(buf[node + 6])
-        nused = Int(readuint(buf, node + 6, 2))
+        nused = readint(buf, node + 6, 2)
         p = node + 8 + 2 * f.osize
         for i in 1:nused
-            nbytes = Int(readuint(buf, p, 4))
-            mask = Int(readuint(buf, p + 4, 4))
+            nbytes = readint(buf, p, 4)
+            mask = readint(buf, p + 4, 4)
             off = Vector{Int}(undef, ndl)
             for k in 1:ndl
-                off[k] = Int(readuint(buf, p + 8 + (k - 1) * 8, 8))
+                off[k] = readint(buf, p + 8 + (k - 1) * 8, 8)
             end
             child = readaddr(buf, p + keysz, f.osize)
             p += keysz + f.osize
@@ -133,6 +133,8 @@ function readchunked!(out::Array{T, N}, f::H5File, oi::ObjInfo) where {T, N}
     for k in nd:-1:1
         dstride[k] = a
         a *= oi.dims[k]
+        # HDF5 keeps a chunk below 4 GiB.
+        0 < oi.chunk_dims[k] <= typemax(UInt32) ÷ b || error("this file is damaged: the shape of a chunk is impossible")
         cstride[k] = b
         b *= oi.chunk_dims[k]
     end

@@ -13,8 +13,8 @@ const H5SIG = (0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a)
 const OHDR_SIG = (0x4f, 0x48, 0x44, 0x52)   # "OHDR", a version-2 object header
 const OCHK_SIG = (0x4f, 0x43, 0x48, 0x4b)   # "OCHK", its continuation block
 
-"Highest dataspace rank this reader accepts. MATLAB arrays are far below it."
-const MAXRANK = 8
+"Highest dataspace rank this reader accepts, which is the highest HDF5 allows."
+const MAXRANK = 32
 
 # Addresses are carried as `Int`; -1 means absent or undefined.
 struct H5File
@@ -86,10 +86,10 @@ struct ObjInfo
     data_off::Int    # 0-based file offset of the raw data, -1 if unallocated
     data_size::Int   # bytes
     nd::Int
-    dims::NTuple{MAXRANK, Int}
+    dims::Vector{Int}
     dt_class::Int
     dt_size::Int     # bytes per element
-    dt_signed::Bool  # meaningful only for DT_FIXED
+    dt_signed::Bool  # of a whole number, or of the halves of a complex one
     dt_bigendian::Bool
     # The two halves of a complex number, which a compound datatype describes. -1 and 0
     # when the datatype is not compound, or when its members were not read.
@@ -100,7 +100,7 @@ struct ObjInfo
     # rank plus one: HDF5 appends the element size as a trailing chunk dimension.
     chunk_btree::Int
     chunk_ndl::Int
-    chunk_dims::NTuple{MAXRANK + 1, Int}
+    chunk_dims::Vector{Int}
     nfilters::Int
     filter_ids::NTuple{MAXFILTERS, Int}
     filter_cd1::NTuple{MAXFILTERS, Int}  # first client value; shuffle's is its element size
@@ -111,6 +111,9 @@ struct ObjInfo
     mempty::Bool         # the data holds the array's dimensions, not its elements
     msparse::Int         # row count of a sparse array, -1 when absent
     mobject::Int         # 1 function handle, 2 old-style object, 3 opaque; 0 when absent
+    # The names of a struct's fields in MATLAB's order: file offset and count, or -1 and 0.
+    fields_off::Int
+    nfields::Int
 end
 
 # Mutable twin of ObjInfo, filled while scanning messages. Both object header versions share
@@ -126,7 +129,7 @@ mutable struct ObjAcc
     data_off::Int
     data_size::Int
     nd::Int
-    dims::NTuple{MAXRANK, Int}
+    dims::Vector{Int}
     dt_class::Int
     dt_size::Int
     dt_signed::Bool
@@ -136,7 +139,7 @@ mutable struct ObjAcc
     fill_nonzero::Bool
     chunk_btree::Int
     chunk_ndl::Int
-    chunk_dims::NTuple{MAXRANK + 1, Int}
+    chunk_dims::Vector{Int}
     nfilters::Int
     filter_ids::NTuple{MAXFILTERS, Int}
     filter_cd1::NTuple{MAXFILTERS, Int}
@@ -145,13 +148,15 @@ mutable struct ObjAcc
     mempty::Bool
     msparse::Int
     mobject::Int
+    fields_off::Int
+    nfields::Int
     blocks::Vector{Int}   # (start, length) pairs of message blocks still to scan
 end
 
 ObjAcc() = ObjAcc(
-    -1, -1, Link[], false, -1, -1, LAYOUT_NONE, -1, 0, 0, (0, 0, 0, 0, 0, 0, 0, 0),
-    -1, 0, false, false, -1, 0, false, -1, 0, (0, 0, 0, 0, 0, 0, 0, 0, 0),
-    0, (0, 0, 0, 0), (0, 0, 0, 0), "", 0, false, -1, 0, Int[],
+    -1, -1, Link[], false, -1, -1, LAYOUT_NONE, -1, 0, 0, Int[],
+    -1, 0, false, false, -1, 0, false, -1, 0, Int[],
+    0, (0, 0, 0, 0), (0, 0, 0, 0), "", 0, false, -1, 0, -1, 0, Int[],
 )
 
 function ObjInfo(a::ObjAcc)
@@ -173,6 +178,7 @@ function ObjInfo(a::ObjAcc)
         a.dt_member_class, a.dt_member_size, a.fill_nonzero,
         a.chunk_btree, a.chunk_ndl, a.chunk_dims, a.nfilters, a.filter_ids, a.filter_cd1,
         a.mclass, a.int_decode, a.mempty, a.msparse, a.mobject,
+        a.fields_off, a.nfields,
     )
 end
 
@@ -184,11 +190,32 @@ end
     return v
 end
 
+"""
+A size, count or offset. One too large for an `Int` is larger than any file, so it can only
+come from damage.
+"""
+@inline function readint(buf::Vector{UInt8}, off::Int, n::Int)::Int
+    v = readuint(buf, off, n)
+    v <= typemax(Int) || error("this file is damaged: it holds an impossible size")
+    return v % Int
+end
+
+"""
+Called from a `catch` around code that follows addresses and sizes given by the file. One that
+leads outside the file is damage, and is reported as such; the original error stays attached.
+"""
+function damaged(@nospecialize(e))
+    e isa Union{BoundsError, InexactError, DecodingError} || rethrow()
+    return error("this file is damaged: part of it does not hold what it should")
+end
+
 # All-ones is HDF5's undefined address.
 @inline function readaddr(buf::Vector{UInt8}, off::Int, n::Int)::Int
     v = readuint(buf, off, n)
     mask = n >= 8 ? typemax(UInt64) : (UInt64(1) << (8 * n)) - UInt64(1)
-    return v == mask ? -1 : Int(v)
+    v == mask && return -1
+    v <= typemax(Int) || error("this file is damaged: it holds an impossible address")
+    return v % Int
 end
 
 @inline function sigat(buf::Vector{UInt8}, off::Int, sig::NTuple{4, UInt8})
@@ -228,7 +255,7 @@ function open_h5(path::String)
         osize = Int(buf[sb + 14])
         lsize = Int(buf[sb + 15])
         p = sb + 24                   # past prefix, K values and consistency flags
-        baseaddr = Int(readuint(buf, p, osize))
+        baseaddr = readint(buf, p, osize)
         checklength(buf, readaddr(buf, p + 2 * osize, osize))
         # base, free-space, end-of-file and driver-info addresses, then the root symbol
         # table entry, whose object header address follows its link-name offset.
@@ -239,7 +266,7 @@ function open_h5(path::String)
         lsize = Int(buf[sb + 11])
         p = sb + 12                   # past signature, version, sizes and consistency flags
         checkblock(buf, sb, p + 4 * osize, "the superblock")
-        baseaddr = Int(readuint(buf, p, osize))
+        baseaddr = readint(buf, p, osize)
         # base address, superblock extension, end of file, then the root object header.
         root = readaddr(buf, p + 3 * osize, osize)
         # libhdf5 works from where the superblock actually is. A stored base that says
@@ -274,19 +301,12 @@ end
     return (t[1], t[2], t[3], v)
 end
 
-"Chunk dimension `k`; they are 4 bytes each, unlike dataspace dimensions."
-@inline function cdimat(buf::Vector{UInt8}, q::Int, k::Int, ndl::Int)::Int
-    return k <= ndl ? Int(readuint(buf, q + (k - 1) * 4, 4)) : 0
-end
-
-# Top-level rather than closures: a closure capturing a loop-mutated local boxes it, which
-# makes the enclosing frame unresolvable under `--trim=safe`.
-@inline function dimat(buf::Vector{UInt8}, d::Int, k::Int, nd::Int, ls::Int)::Int
-    return k <= nd ? Int(readuint(buf, d + (k - 1) * ls, ls)) : 0
-end
+"The `n` dimensions listed at `off`, of `width` bytes each."
+readdims(buf::Vector{UInt8}, off::Int, n::Int, width::Int) =
+    Int[readint(buf, off + (k - 1) * width, width) for k in 1:n]
 
 "MATLAB dimension `k`, recovered from the reversed dimensions HDF5 stores."
-@inline function matdim(dims::NTuple{MAXRANK, Int}, k::Int, nd::Int)::Int
+@inline function matdim(dims::Vector{Int}, k::Int, nd::Int)::Int
     return k <= nd ? dims[nd - k + 1] : 1
 end
 
@@ -300,15 +320,15 @@ function cstring(buf::Vector{UInt8}, off::Int, n::Int)
 end
 
 """
-Locate the parts of an attribute message: its name, and the class, element size and file
-offset of its data. Version 1 pads the name, datatype and dataspace blocks out to a multiple
-of 8 bytes; versions 2 and 3 pad nothing, and version 3 inserts a character-set byte.
+Locate the parts of an attribute message: its name, its element size, and the file offsets of its
+data and of its dataspace. Version 1 pads the name, datatype and dataspace blocks out to a
+multiple of 8 bytes; versions 2 and 3 pad nothing, and version 3 inserts a character-set byte.
 """
 function attrinfo(buf::Vector{UInt8}, d::Int)
     av = Int(buf[d + 1])
-    namesize = Int(readuint(buf, d + 2, 2))
-    dtsize = Int(readuint(buf, d + 4, 2))
-    dssize = Int(readuint(buf, d + 6, 2))
+    namesize = readint(buf, d + 2, 2)
+    dtsize = readint(buf, d + 4, 2)
+    dssize = readint(buf, d + 6, 2)
     p = d + 8
     av == 3 && (p += 1)
     name = cstring(buf, p, namesize)
@@ -316,16 +336,17 @@ function attrinfo(buf::Vector{UInt8}, d::Int)
         p += 8 * cld(namesize, 8)
         dtoff = p
         p += 8 * cld(dtsize, 8)
+        dsoff = p
         p += 8 * cld(dssize, 8)
     else
         p += namesize
         dtoff = p
         p += dtsize
+        dsoff = p
         p += dssize
     end
-    acls = Int(buf[dtoff + 1] & 0x0f)
-    asize = Int(readuint(buf, dtoff + 4, 4))
-    return name, acls, asize, p
+    asize = readint(buf, dtoff + 4, 4)
+    return name, asize, p, dsoff
 end
 
 """
@@ -345,7 +366,7 @@ function readlink(f::H5File, d::Int)
     !iszero(flags & 0x04) && (p += 8)             # creation order
     !iszero(flags & 0x10) && (p += 1)             # name character set
     lensize = 1 << (flags & 0x03)
-    namelen = Int(readuint(buf, p, lensize))
+    namelen = readint(buf, p, lensize)
     p += lensize
     name = String(buf[(p + 1):(p + namelen)])
     p += namelen
@@ -372,18 +393,12 @@ function handle_message!(a::ObjAcc, f::H5File, mtype::Int, d::Int)
         # Version 1 has one reserved byte and four more after the flags; version 2 replaces
         # all five with a single type byte, so the dimension list starts four bytes earlier.
         q = d + (v == 1 ? 8 : 4)
-        ls = f.lsize
-        a.dims = (
-            dimat(buf, q, 1, a.nd, ls), dimat(buf, q, 2, a.nd, ls),
-            dimat(buf, q, 3, a.nd, ls), dimat(buf, q, 4, a.nd, ls),
-            dimat(buf, q, 5, a.nd, ls), dimat(buf, q, 6, a.nd, ls),
-            dimat(buf, q, 7, a.nd, ls), dimat(buf, q, 8, a.nd, ls),
-        )
+        a.dims = readdims(buf, q, a.nd, f.lsize)
     elseif mtype == 3                    # datatype
         # Byte 0 packs version in the high nibble and class in the low nibble.
         a.dt_class = Int(buf[d + 1] & 0x0f)
         a.dt_signed = !iszero((buf[d + 2] >> 3) & 0x01)
-        a.dt_size = Int(readuint(buf, d + 4, 4))
+        a.dt_size = readint(buf, d + 4, 4)
         # Bit 0 of the class bit field is the byte order of a number.
         a.dt_bigendian = !iszero(buf[d + 2] & 0x01)
         cv = Int(buf[d + 1] >> 4)
@@ -401,8 +416,9 @@ function handle_message!(a::ObjAcc, f::H5File, mtype::Int, d::Int)
             m = d + 8 + (cv == 1 ? 8 * div(n + 8, 8) + 32 : n + 1 + countwidth(a.dt_size))
             if m + 8 <= length(buf)
                 a.dt_member_class = Int(buf[m + 1] & 0x0f)
-                a.dt_member_size = Int(readuint(buf, m + 4, 4))
+                a.dt_member_size = readint(buf, m + 4, 4)
                 a.dt_bigendian = !iszero(buf[m + 2] & 0x01)
+                a.dt_signed = !iszero((buf[m + 2] >> 3) & 0x01)
             end
         end
     elseif mtype == 2                    # link info
@@ -411,13 +427,13 @@ function handle_message!(a::ObjAcc, f::H5File, mtype::Int, d::Int)
         a.link_heap = readaddr(buf, p, f.osize)
         a.link_btree = readaddr(buf, p + f.osize, f.osize)
     elseif mtype == 4                    # fill value, old form: a size, then the value
-        a.fill_nonzero = anynonzero(buf, d + 4, Int(readuint(buf, d, 4)))
+        a.fill_nonzero = anynonzero(buf, d + 4, readint(buf, d, 4))
     elseif mtype == 5                    # fill value
         # Version 3 packs into flags what versions 1 and 2 keep in a byte each.
         v3 = buf[d + 1] == 0x03
         defined = v3 ? !iszero(buf[d + 2] & 0x20) : !iszero(buf[d + 4])
         q = d + (v3 ? 2 : 4)
-        a.fill_nonzero = defined && anynonzero(buf, q + 4, Int(readuint(buf, q, 4)))
+        a.fill_nonzero = defined && anynonzero(buf, q + 4, readint(buf, q, 4))
     elseif mtype == 6                    # link
         name, addr = readlink(f, d)
         addr >= 0 && push!(a.links, (name, addr))
@@ -426,7 +442,7 @@ function handle_message!(a::ObjAcc, f::H5File, mtype::Int, d::Int)
         if v == 3 || v == 4
             a.layout = Int(buf[d + 2])
             if a.layout == LAYOUT_COMPACT
-                a.data_size = Int(readuint(buf, d + 2, 2))
+                a.data_size = readint(buf, d + 2, 2)
                 a.data_off = d + 4
             elseif a.layout == LAYOUT_CONTIGUOUS
                 addr = readaddr(buf, d + 2, f.osize)
@@ -442,13 +458,7 @@ function handle_message!(a::ObjAcc, f::H5File, mtype::Int, d::Int)
                     error("chunk dimensionality above $(MAXRANK + 1) is not supported")
                 a.chunk_btree = readaddr(buf, d + 3, f.osize)
                 q = d + 3 + f.osize
-                a.chunk_dims = (
-                    cdimat(buf, q, 1, a.chunk_ndl), cdimat(buf, q, 2, a.chunk_ndl),
-                    cdimat(buf, q, 3, a.chunk_ndl), cdimat(buf, q, 4, a.chunk_ndl),
-                    cdimat(buf, q, 5, a.chunk_ndl), cdimat(buf, q, 6, a.chunk_ndl),
-                    cdimat(buf, q, 7, a.chunk_ndl), cdimat(buf, q, 8, a.chunk_ndl),
-                    cdimat(buf, q, 9, a.chunk_ndl),
-                )
+                a.chunk_dims = readdims(buf, q, a.chunk_ndl, 4)
             end
         elseif v == 1 || v == 2
             ndl = Int(buf[d + 2])
@@ -461,7 +471,7 @@ function handle_message!(a::ObjAcc, f::H5File, mtype::Int, d::Int)
             end
             q += ndl * 4                 # dimension sizes, in elements
             if a.layout == LAYOUT_COMPACT
-                a.data_size = Int(readuint(buf, q, 4))
+                a.data_size = readint(buf, q, 4)
                 a.data_off = q + 4
             end
         else
@@ -477,15 +487,15 @@ function handle_message!(a::ObjAcc, f::H5File, mtype::Int, d::Int)
         ids = (0, 0, 0, 0)
         cd1 = (0, 0, 0, 0)
         for i in 1:(a.nfilters)
-            fid = Int(readuint(buf, q, 2))
+            fid = readint(buf, q, 2)
             # Version 2 omits the name-length field for the registered filters.
             named = fv == 1 || fid >= 256
             hdrlen = named ? 8 : 6
-            namelen = named ? Int(readuint(buf, q + 2, 2)) : 0
-            nclient = Int(readuint(buf, q + hdrlen - 2, 2))
+            namelen = named ? readint(buf, q + 2, 2) : 0
+            nclient = readint(buf, q + hdrlen - 2, 2)
             r = q + hdrlen + (fv == 1 ? 8 * cld(namelen, 8) : namelen)
             ids = settuple4(ids, i, fid)
-            cd1 = settuple4(cd1, i, nclient >= 1 ? Int(readuint(buf, r, 4)) : 0)
+            cd1 = settuple4(cd1, i, nclient >= 1 ? readint(buf, r, 4) : 0)
             r += 4 * nclient
             fv == 1 && !iseven(nclient) && (r += 4)   # pad the block to 8 bytes
             q = r
@@ -493,21 +503,25 @@ function handle_message!(a::ObjAcc, f::H5File, mtype::Int, d::Int)
         a.filter_ids = ids
         a.filter_cd1 = cd1
     elseif mtype == 12                   # attribute
-        aname, acls, asize, adata = attrinfo(buf, d)
+        aname, asize, adata, aspace = attrinfo(buf, d)
         if aname == "MATLAB_class"
             a.mclass = cstring(buf, adata, asize)
         elseif aname == "MATLAB_int_decode"
-            a.int_decode = Int(readuint(buf, adata, asize))
+            a.int_decode = readint(buf, adata, asize)
         elseif aname == "MATLAB_empty"
             a.mempty = !iszero(readuint(buf, adata, asize))
         elseif aname == "MATLAB_sparse"
-            a.msparse = Int(readuint(buf, adata, asize))
+            a.msparse = readint(buf, adata, asize)
         elseif aname == "MATLAB_object_decode"
-            a.mobject = Int(readuint(buf, adata, asize))
+            a.mobject = readint(buf, adata, asize)
+        elseif aname == "MATLAB_fields"
+            # A list, so its dataspace has one dimension, after 8 bytes or, in version 2, 4.
+            a.fields_off = adata
+            a.nfields = readint(buf, aspace + (isone(buf[aspace + 1]) ? 8 : 4), f.lsize)
         end
     elseif mtype == 16                   # object header continuation
         addr = readaddr(buf, d, f.osize)
-        len = Int(readuint(buf, d + f.osize, f.lsize))
+        len = readint(buf, d + f.osize, f.lsize)
         if addr >= 0
             push!(a.blocks, foff(f, addr))
             push!(a.blocks, len)
@@ -522,9 +536,9 @@ end
 "Version-1 object header: a fixed 12-byte prefix, then messages on 8-byte boundaries."
 function scan_v1!(a::ObjAcc, f::H5File, o::Int)
     buf = f.buf
-    nmsg = Int(readuint(buf, o + 2, 2))
+    nmsg = readint(buf, o + 2, 2)
     push!(a.blocks, o + 16)
-    push!(a.blocks, Int(readuint(buf, o + 8, 4)))
+    push!(a.blocks, readint(buf, o + 8, 4))
     seen = 0
     bi = 1
     while bi <= length(a.blocks) && seen < nmsg
@@ -532,8 +546,8 @@ function scan_v1!(a::ObjAcc, f::H5File, o::Int)
         stop = p + a.blocks[bi + 1]
         bi += 2
         while p + 8 <= stop && seen < nmsg
-            mtype = Int(readuint(buf, p, 2))
-            msize = Int(readuint(buf, p + 2, 2))
+            mtype = readint(buf, p, 2)
+            msize = readint(buf, p + 2, 2)
             d = p + 8
             seen += 1
             # Bit 1 of the flags says the body is a pointer to a message held elsewhere, not
@@ -574,7 +588,7 @@ function scan_v2!(a::ObjAcc, f::H5File, o::Int)
     !iszero(flags & 0x20) && (p += 16)            # access, modification, change, birth times
     !iszero(flags & 0x10) && (p += 4)             # maximum compact and minimum dense counts
     sizesize = 1 << (flags & 0x03)
-    chunklen = Int(readuint(buf, p, sizesize))
+    chunklen = readint(buf, p, sizesize)
     p += sizesize
     ordered = !iszero(flags & 0x04)
     push!(a.blocks, p)
@@ -599,7 +613,7 @@ function scan_v2!(a::ObjAcc, f::H5File, o::Int)
         # message, left where one was deleted, is not a gap: others may follow it.
         while q + 4 + (ordered ? 2 : 0) <= stop
             mtype = Int(buf[q + 1])
-            msize = Int(readuint(buf, q + 1, 2))
+            msize = readint(buf, q + 1, 2)
             d = q + 4 + (ordered ? 2 : 0)
             iszero(buf[q + 4] & 0x02) ||
                 error("this file shares an object header message, which is not read")
@@ -610,7 +624,16 @@ function scan_v2!(a::ObjAcc, f::H5File, o::Int)
     return nothing
 end
 
+"Read the object header at `addr`."
 function objinfo(f::H5File, addr::Int)
+    try
+        return scanheader(f, addr)
+    catch e
+        damaged(e)
+    end
+end
+
+function scanheader(f::H5File, addr::Int)
     o = foff(f, addr)
     a = ObjAcc()
     if sigat(f.buf, o, OHDR_SIG)
@@ -630,7 +653,7 @@ function heapname(f::H5File, heap::Int, nameoff::Int)
     # otherwise be read as an offset into nothing.
     (buf[h + 1] == 0x48 && buf[h + 2] == 0x45 && buf[h + 3] == 0x41 && buf[h + 4] == 0x50) || # noidiom
         error("expected a HEAP at the address the group gives for its names")
-    dseg = foff(f, Int(readuint(buf, h + 8 + 2 * f.lsize, f.osize)))
+    dseg = foff(f, readint(buf, h + 8 + 2 * f.lsize, f.osize))
     s = dseg + nameoff
     e = s
     while !iszero(buf[e + 1])
@@ -659,7 +682,7 @@ function walk_group!(names::Vector{String}, addrs::Vector{Int}, f::H5File, btree
         # Node type 0 indexes a group's names; type 1 indexes the chunks of a dataset.
         iszero(buf[node + 5]) || error("expected a tree of group names, not of data chunks")
         level = Int(buf[node + 6])
-        nused = Int(readuint(buf, node + 6, 2))
+        nused = readint(buf, node + 6, 2)
         p = node + 8 + 2 * f.osize
         kids = length(todo)
         for i in 1:nused
@@ -671,11 +694,11 @@ function walk_group!(names::Vector{String}, addrs::Vector{Int}, f::H5File, btree
             else
                 snod = foff(f, child)
                 (buf[snod + 1] == 0x53 && buf[snod + 2] == 0x4e) || error("expected a SNOD node") # noidiom
-                nsym = Int(readuint(buf, snod + 6, 2))
+                nsym = readint(buf, snod + 6, 2)
                 esz = 2 * f.osize + 24
                 for k in 0:(nsym - 1)
                     e = snod + 8 + k * esz
-                    push!(names, heapname(f, heap, Int(readuint(buf, e, f.osize))))
+                    push!(names, heapname(f, heap, readint(buf, e, f.osize)))
                     push!(addrs, readaddr(buf, e + f.osize, f.osize))
                 end
             end
@@ -688,9 +711,18 @@ end
 
 """
 The members of the group whose header `oi` describes. An old-style group indexes its names
-through a local heap and a B-tree; a compact group carries them directly as link messages, and a dense one keeps those in a heap.
+through a local heap and a B-tree; a compact group carries them directly as link messages, and a
+dense one keeps those in a heap.
 """
 function groupentries(f::H5File, oi::ObjInfo)
+    try
+        return scangroup(f, oi)
+    catch e
+        damaged(e)
+    end
+end
+
+function scangroup(f::H5File, oi::ObjInfo)
     names = String[]
     addrs = Int[]
     if oi.stab_btree >= 0
@@ -707,6 +739,84 @@ function groupentries(f::H5File, oi::ObjInfo)
 end
 
 groupentries(f::H5File, addr::Int) = groupentries(f, objinfo(f, addr))
+
+"The members of a struct in the order MATLAB shows them, which may not be the order of the file."
+function orderedentries(f::H5File, oi::ObjInfo)
+    names, addrs = groupentries(f, oi)
+    oi.fields_off < 0 && return names, addrs
+    place = Dict{String, Int}()
+    for i in eachindex(names)
+        place[names[i]] = i
+    end
+    order = Int[]
+    for name in fieldorder(f, oi)
+        i = pop!(place, name, 0)
+        i > 0 && push!(order, i)
+    end
+    # HDF5 tools add and remove fields without touching the list.
+    for i in eachindex(names)
+        haskey(place, names[i]) && push!(order, i)
+    end
+    return names[order], addrs[order]
+end
+
+function fieldorder(f::H5File, oi::ObjInfo)
+    try
+        return scanfieldorder(f, oi)
+    catch e
+        damaged(e)
+    end
+end
+
+"""
+Read the attribute `MATLAB_fields`. Each name is a length, then the address of a "global heap
+collection" and the number of an object in it.
+"""
+function scanfieldorder(f::H5File, oi::ObjInfo)
+    buf = f.buf
+    out = String[]
+    # The names of a struct are written one after the other, and one collection holds those of
+    # many structs. So each search goes on from the object found last.
+    heap = -1
+    at = 0
+    for k in 1:oi.nfields
+        p = oi.fields_off + (k - 1) * (8 + f.osize)
+        len = readint(buf, p, 4)
+        addr = readaddr(buf, p + 4, f.osize)
+        index = readint(buf, p + 4 + f.osize, 4)
+        next = addr == heap ? findobject(f, heap, at, index) : -1
+        next < 0 && (next = findobject(f, addr, 0, index))
+        next < 0 && error("this file is damaged: the name of a field is missing")
+        heap = addr
+        at = next
+        len <= readint(buf, at + 8, f.lsize) ||
+            error("this file is damaged: the name of a field is cut short")
+        q = at + 8 + f.lsize
+        push!(out, String(buf[(q + 1):(q + len)]))
+    end
+    return out
+end
+
+"""
+The file offset of object `index` in the global heap collection at address `heap`, or -1. The
+search starts at the object at `from`, or at the first one when `from` is 0.
+"""
+function findobject(f::H5File, heap::Int, from::Int, index::Int)
+    buf = f.buf
+    h = foff(f, heap)
+    checksig(buf, h, (0x47, 0x43, 0x4f, 0x4c), "a global heap")     # "GCOL"
+    stop = h + readint(buf, h + 8, f.lsize)
+    q = iszero(from) ? h + 8 + f.lsize : from
+    while q + 8 + f.lsize <= stop
+        i = readint(buf, q, 2)
+        iszero(i) && return -1                                      # free space
+        i == index && return q
+        n = readint(buf, q + 8, f.lsize)
+        n <= stop - q || error("this file is damaged: a name runs past the end of its heap")
+        q += 8 + f.lsize + 8 * cld(n, 8)
+    end
+    return -1
+end
 
 "True when this object header describes a group rather than a dataset."
 isgroup(oi::ObjInfo) = oi.stab_btree >= 0 || oi.linkinfo || !isempty(oi.links)

@@ -476,8 +476,7 @@ struct of its properties. [The format](format.md#Writing-back-what-you-read) has
 
 - An empty tuple. A cell of one row needs at least one item, so it stops with an error. An
   empty `Array{Any}` writes an empty cell.
-- Complex numbers, `datetime` and `string`. This package reads all of these. It writes none
-  of them yet.
+- `datetime` and `string`. This package reads both. It writes neither yet.
 - Struct arrays, tables and objects as themselves. They are written in the simpler form above.
 - Sparse arrays as sparse. A sparse array is written as a full one.
 
@@ -509,7 +508,7 @@ For everything else, MAT.jl is the better tool.
 |---|---|---|
 | MATLAB versions | 4, 5, 6, 7 and 7.3 | 7.3 only |
 | The HDF5 C library | needed | not used |
-| `matread(path)` gives a `Dict` | yes | yes |
+| `matread(path)` gives a dictionary | yes | yes |
 | `datetime`, `string` | full values | full values |
 | `table`, `categorical` | full values | full values |
 | function handles | the stored values | the stored values |

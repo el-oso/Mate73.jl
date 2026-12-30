@@ -3,7 +3,7 @@
 #
 #   julia --project=. matlab/roundtrip.jl write     # writes matlab/ours.mat
 #   matlab -batch "addpath('matlab'); check_ours"   # checks it, then writes matlab/theirs.mat
-#   julia --project=. matlab/roundtrip.jl read      # both files must read the same
+#   julia --project=. matlab/roundtrip.jl read      # all the files must read the same
 #
 # `check_ours.m` builds the same values, so a variable added here must be added there.
 
@@ -52,6 +52,11 @@ function writeours()
         "manyfields" => NamedTuple(Symbol("f", i) => Float64(i) for i in 1:200),
         # The names of the fields take more than one block of the file.
         "manystructs" => Any[(q = Float64(i), p = 1.0) for _ in 1:1, i in 1:3000],
+        "z" => [1.0 + 2.0im 3.0 - 4.0im],
+        "zsingle" => ComplexF32[1 + 2im; 3 - 4im;;],
+        "zint" => Complex{Int16}[1 + 2im 3 - 4im],
+        "zbig" => [complex(mod(i, 100), mod(j, 7)) * 1.0 for i in 1:500, j in 1:300],
+        "rank10" => reshape(collect(1.0:16.0), 1, 2, 1, 1, 2, 1, 2, 1, 1, 2),
         "zerod" => fill(4.0),
         "vec_" => [1.0, 2.0, 3.0],
         "vec_empty" => Float64[],
@@ -68,10 +73,25 @@ function compare()
         error("the files hold different names: ", symdiff(keys(ours), keys(theirs)))
     # MATLAB has no arrays of one dimension, so a `Vector` comes back from it as one column.
     shape(k, x) = startswith(k, "vec_") ? vec(x) : x
-    same(a, b) = isequal(a, b) && typeof(a) == typeof(b)
+    # Two dictionaries are equal whatever the order of their keys.
+    order(x) = x isa AbstractDict ? [k => order(v) for (k, v) in x] : nothing
+    same(a, b) = isequal(a, b) && typeof(a) == typeof(b) && isequal(order(a), order(b))
     bad = [k for k in keys(ours) if !same(shape(k, ours[k]), shape(k, theirs[k]))]
     isempty(bad) || error("these read differently from MATLAB's file: ", bad)
     println("all ", length(ours), " variables agree")
+    # Ours after `check_ours.m` has had MATLAB add to it and change it.
+    edited = matread(joinpath(@__DIR__, "edited.mat"))
+    want = copy(ours)
+    want["cfg"] = merge(ours["cfg"], typeof(ours["cfg"])("extra" => "new"))
+    want["text"] = "replaced"
+    want["scalar"] = [3.0;;]
+    want["later"] = Any[[1.0;;] "b"]
+    want["tall"][3] = 77
+    want["deep"][2:3, 5] = [8, 9]
+    bad = [k for k in keys(want) if !(haskey(edited, k) && same(want[k], edited[k]))]
+    isempty(bad) || error("these read wrong after MATLAB edited the file: ", bad)
+    size(edited["added"]) == (40, 40) || error("the variable MATLAB added is not there")
+    println("and so do they after MATLAB edits the file")
     println("file sizes: Mate73 ", filesize(OURS), ", MATLAB ", filesize(THEIRS))
     return nothing
 end

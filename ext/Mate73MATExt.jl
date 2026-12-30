@@ -12,6 +12,6 @@ Mate73.addvalue!(w::MatWriter, parent::Int, name::String, s::MatlabStructArray) 
 
 # ponytail: a struct of columns, since nothing in this package writes a MATLAB table.
 Mate73.addvalue!(w::MatWriter, parent::Int, name::String, t::MatlabTable) =
-    Mate73.addvalue!(w, parent, name, Dict{String, Any}(String.(t.names) .=> t.columns))
+    Mate73.addvalue!(w, parent, name, Mate73.OrderedDict{String, Any}(String.(t.names) .=> t.columns))
 
 end # module Mate73MATExt

@@ -43,26 +43,41 @@ for n = 1:200
 end
 % The names of the fields take more than one block of the file.
 e.manystructs = arrayfun(@(n) struct('q', n, 'p', 1), 1:3000, 'UniformOutput', false);
+e.z = [1+2i, 3-4i];
+e.zsingle = single([1+2i; 3-4i]);
+e.zint = complex(int16([1 3]), int16([2 -4]));
+[i, j] = ndgrid(1:500, 1:300);
+e.zbig = complex(mod(i, 100), mod(j, 7));
+e.rank10 = reshape(1:16, [1 2 1 1 2 1 2 1 1 2]);
 e.zerod = 4;
 e.vec_ = [1; 2; 3];
 e.vec_empty = zeros(0, 1);
 e.vec_long = mod((1:50000)', 100);
 e.mixed = [zeros(100000, 1, 'uint16'); noise];
 
-d = load(fullfile(here, 'ours.mat'));
-names = fieldnames(e);
-assert(isequal(sort(names), sort(fieldnames(d))), 'the file holds different names');
-% A difference stops the script only at its end, since a run of this job is slow to repeat.
-bad = 0;
-for n = 1:numel(names)
-    want = e.(names{n});
-    got = d.(names{n});
-    if ~same(got, want)
-        bad = bad + 1;
-        fprintf('DIFFERS %s: %s %s, not %s %s\n', names{n}, class(got), mat2str(size(got)), class(want), mat2str(size(want)));
-    end
-end
-fprintf('MATLAB %s reads %d of %d variables as written\n', version, numel(names) - bad, numel(names));
+bad = differences(load(fullfile(here, 'ours.mat')), e);
+fprintf('MATLAB %s reads %d of %d variables as written\n', version, numel(fieldnames(e)) - bad, numel(fieldnames(e)));
+
+% MATLAB adds to a file, replaces what it holds and writes into the middle of an array.
+edited = fullfile(here, 'edited.mat');
+copyfile(fullfile(here, 'ours.mat'), edited);
+want = e;
+want.cfg.extra = 'new';
+want.text = 'replaced';
+want.added = magic(40);
+save(edited, '-struct', 'want', 'cfg', 'text', 'added', '-append');
+want.tall(3) = 77;
+want.deep(2:3, 5) = [8; 9];
+want.scalar = 3;
+want.later = {1, 'b'};
+m = matfile(edited, 'Writable', true);
+m.tall(3, 1) = 77;
+m.deep(2:3, 5) = [8; 9];
+m.scalar = 3;
+m.later = want.later;
+clear m
+badedits = differences(load(edited), want);
+fprintf('after edits by MATLAB, %d of %d variables are right\n', numel(fieldnames(want)) - badedits, numel(fieldnames(want)));
 
 save(fullfile(here, 'theirs.mat'), '-struct', 'e', '-v7.3');
 
@@ -81,7 +96,38 @@ catch err
     fprintf('names.mat does not load: %s\n', err.message);
 end
 
-assert(bad == 0, '%d variables differ', bad);
+% Whether an array can grow in place, which depends on how it was stored.
+for f = {'theirs.mat', 'ours.mat'}
+    grown = fullfile(here, 'grown.mat');
+    copyfile(fullfile(here, f{1}), grown);
+    try
+        m = matfile(grown, 'Writable', true);
+        m.tall(200004, 1) = 5;
+        fprintf('%s: an array grows to %s\n', f{1}, mat2str(size(m, 'tall')));
+    catch err
+        fprintf('%s: an array does not grow: %s\n', f{1}, err.message);
+    end
+    clear m
+    delete(grown);
+end
+
+assert(bad == 0 && badedits == 0, '%d variables differ, and %d after edits', bad, badedits);
+
+% Print each variable that differs, and count them. A difference stops the script only at its
+% end, since a run of this job is slow to repeat.
+function bad = differences(d, e)
+names = fieldnames(e);
+assert(isequal(sort(names), sort(fieldnames(d))), 'the file holds different names');
+bad = 0;
+for n = 1:numel(names)
+    want = e.(names{n});
+    got = d.(names{n});
+    if ~same(got, want)
+        bad = bad + 1;
+        fprintf('DIFFERS %s: %s %s, not %s %s\n', names{n}, class(got), mat2str(size(got)), class(want), mat2str(size(want)));
+    end
+end
+end
 
 % `isequal` takes 1, true and int32(1) for the same, and does not look at the order of fields, so
 % both are compared all the way down.

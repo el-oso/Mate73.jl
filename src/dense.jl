@@ -39,17 +39,17 @@ function FractalHeap(f::H5File, addr::Int)
     stop = p + 2 + 2 * f.lsize + 2 + 2 + f.osize + 2
     iszero(readuint(buf, h + 7, 2)) || error("this file compresses the names of a group, which is not read")
     checkblock(buf, h, stop, "a fractal heap")
-    maxobject = Int(readuint(buf, h + 10, 4))
-    width = Int(readuint(buf, p, 2))
-    first = Int(readuint(buf, p + 2, f.lsize))
-    maxdirect = Int(readuint(buf, p + 2 + f.lsize, f.lsize))
-    bits = Int(readuint(buf, p + 2 + 2 * f.lsize, 2))
+    maxobject = readint(buf, h + 10, 4)
+    width = readint(buf, p, 2)
+    first = readint(buf, p + 2, f.lsize)
+    maxdirect = readint(buf, p + 2 + f.lsize, f.lsize)
+    bits = readint(buf, p + 2 + 2 * f.lsize, 2)
     q = p + 2 + 2 * f.lsize + 4
     (ispow2(width) && ispow2(first) && ispow2(maxdirect) && first <= maxdirect <= 2^32) ||
         error("a fractal heap has blocks of an impossible size")
     return FractalHeap(
         cld(bits, 8), min(cld(trailing_zeros(maxdirect), 8), countwidth(maxobject)), width, first,
-        maxdirect, readaddr(buf, q, f.osize), Int(readuint(buf, q + f.osize, 2)),
+        maxdirect, readaddr(buf, q, f.osize), readint(buf, q + f.osize, 2),
         !iszero(buf[h + 10] & 0x02), Set{Int}(),
     )
 end
@@ -117,8 +117,8 @@ function heaplink(f::H5File, h::FractalHeap, p::Int)
     buf = f.buf
     # Bits 4 and 5 are 0 for an object in the heap's blocks; others are stored elsewhere.
     iszero(buf[p + 1] & 0x30) || error("a name in this file is too long to read")
-    off = Int(readuint(buf, p + 1, h.offwidth))
-    len = Int(readuint(buf, p + 1 + h.offwidth, h.lenwidth))
+    off = readint(buf, p + 1, h.offwidth)
+    len = readint(buf, p + 1 + h.offwidth, h.lenwidth)
     at = heapoffset(f, h, off, len)
     at + len <= length(buf) || error("a group's names run past the end of the file")
     return readlink(f, at)
@@ -137,10 +137,10 @@ function denselinks!(names::Vector{String}, addrs::Vector{Int}, f::H5File, heap:
     checksig(buf, t, (0x42, 0x54, 0x48, 0x44), "a B-tree")                # "BTHD"
     checkblock(buf, t, t + 16 + f.osize + 2 + f.lsize, "a B-tree")
     buf[t + 6] == 0x05 || error("expected a tree of group names")
-    nodesize = Int(readuint(buf, t + 6, 4))
-    recsize = Int(readuint(buf, t + 10, 2))
-    depth = Int(readuint(buf, t + 12, 2))
-    total = Int(readuint(buf, t + 16 + f.osize + 2, f.lsize))
+    nodesize = readint(buf, t + 6, 4)
+    recsize = readint(buf, t + 10, 2)
+    depth = readint(buf, t + 12, 2)
+    total = readint(buf, t + 16 + f.osize + 2, f.lsize)
     (recsize > 4 && nodesize > 10 + recsize && depth <= 32) || error("a B-tree has an impossible shape")
 
     # A child pointer holds an address, the child's record count, and, above the lowest inner
@@ -162,7 +162,7 @@ function denselinks!(names::Vector{String}, addrs::Vector{Int}, f::H5File, heap:
     # (address, record count, level); a leaf is level 0.
     todo = Tuple{Int, Int, Int}[]
     root = readaddr(buf, t + 16, f.osize)
-    root >= 0 && push!(todo, (root, Int(readuint(buf, t + 16 + f.osize, 2)), depth))
+    root >= 0 && push!(todo, (root, readint(buf, t + 16 + f.osize, 2), depth))
     while !isempty(todo)
         visits += 1
         checkvisits(visits, buf)
@@ -187,7 +187,7 @@ function denselinks!(names::Vector{String}, addrs::Vector{Int}, f::H5File, heap:
             p = node + 6 + n * recsize + i * ptr
             child = readaddr(buf, p, f.osize)
             child >= 0 || error("a B-tree node is missing a child")
-            push!(todo, (child, Int(readuint(buf, p + f.osize, countsize)), level - 1))
+            push!(todo, (child, readint(buf, p + f.osize, countsize), level - 1))
         end
     end
     records == total || error("a B-tree holds ", records, " names, not the ", total, " it says")

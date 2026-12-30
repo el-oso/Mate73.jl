@@ -63,7 +63,7 @@ end
     end
     d = matread(joinpath(dir, "empty_struct_arrays.mat"))
     @test [size(d[k]) for k in ("s00", "s01", "s10")] == [(0, 0), (0, 1), (1, 0)]
-    @test all(v -> v isa Matrix{Dict{String, Any}}, values(d))
+    @test all(v -> v isa Matrix{<:AbstractDict{String, Any}}, values(d))
 end
 
 @testitem "objects from before metadata version 4 read" begin
@@ -187,4 +187,49 @@ end
     bytes[(stop + 1):(stop + 4)] = reinterpret(UInt8, [UInt32(checksum(bytes, h, stop - h))])
     write(path, bytes)
     @test_throws "impossible size" matopen(path)
+end
+
+@testitem "arrays of up to 32 dimensions read back" begin
+    using Mate73
+    import MAT
+
+    path = joinpath(mktempdir(), "nd.mat")
+    for n in (9, 12, 32)
+        a = reshape(collect(1.0:16.0), ntuple(k -> k in (2, 5, 7, n) ? 2 : 1, n))
+        matwrite(path, "a" => a)
+        @test matread(path)["a"] == a
+        @test matread(matopen(path), "a", Array{Float64, n}) == a
+        @test MAT.matread(path)["a"] == a
+    end
+end
+
+@testitem "any damage is reported as damage" begin
+    using Mate73, Random
+    import MAT
+
+    rng = Xoshiro(7)
+    dir = mktempdir()
+    ours, theirs = joinpath(dir, "ours.mat"), joinpath(dir, "theirs.mat")
+    matwrite(ours, "a" => zeros(300, 300), "s" => (b = 1.0, a = "x"), "c" => (1.0, [1 + 2im]))
+    MAT.matwrite(theirs, Dict{String, Any}("v$i" => Float64(i) for i in 1:40))
+    fixtures = joinpath(@__DIR__, "fixtures", "v7.3")
+    files = [ours, theirs, joinpath(fixtures, "struct.mat"), joinpath(fixtures, "user_defined_classdefs.mat")]
+    other = Set{Any}()
+    for file in files
+        good = read(file)
+        for _ in 1:300
+            bad = copy(good)
+            for _ in 1:rand(rng, 1:3)
+                bad[rand(rng, 513:length(bad))] = rand(rng, UInt8)
+            end
+            path = joinpath(dir, "bad.mat")
+            write(path, bad)
+            try
+                matread(path)
+            catch e
+                e isa ErrorException || push!(other, (basename(file), typeof(e)))
+            end
+        end
+    end
+    @test isempty(other)
 end

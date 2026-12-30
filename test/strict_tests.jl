@@ -114,7 +114,7 @@ end
     )
     @test_throws "may not hold" push!(MatWriter(), "a/b", 1.0)
     # Int128 has no MATLAB class, so no method takes it.
-    @test_throws MethodError push!(MatWriter(), "a", Int128[1])
+    @test_throws "cannot write a value of type Int128" push!(MatWriter(), "a", Int128[1])
 end
 
 @testitem "libhdf5 opens the empty arrays this package writes" setup = [Strict] begin

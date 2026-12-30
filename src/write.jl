@@ -171,6 +171,24 @@ function datatype_message(::Type{T}) where {T <: Integer}
 end
 
 """
+Datatype message body for complex numbers: a compound of `real` and `imag`, which is how MATLAB
+stores them. In version 1 a member has a padded name, its offset, and room for a shape it does
+not use.
+"""
+function datatype_message(::Type{Complex{T}}) where {T}
+    v = UInt8[0x16, 0x02, 0x00, 0x00]         # version 1, class 6 (compound); two members
+    putuint!(v, 2 * sizeof(T), 4)
+    for (name, at) in (("real", 0), ("imag", sizeof(T)))
+        append!(v, codeunits(name))
+        putuint!(v, 0, 4)
+        putuint!(v, at, 4)
+        append!(v, zeros(UInt8, 28))
+        append!(v, datatype_message(T))
+    end
+    return v
+end
+
+"""
 Datatype message body for an object reference, which is how a cell array stores its items: 8
 bytes holding the address of another object header.
 """
@@ -434,6 +452,8 @@ function node_messages(
     messages = Tuple{Int, Vector{UInt8}}[]
     if n.kind == NODE_GROUP
         push!(messages, (2, link_info_message()))
+        # Group info, all defaults. libhdf5 adds no member to a group without it.
+        push!(messages, (10, UInt8[0x00, 0x00]))
         for c in n.children
             push!(messages, (6, link_message(w.nodes[c].name, hdrs[c] - base)))
         end
@@ -738,19 +758,21 @@ rawbytes(a::Array{T}) where {T} = collect(reinterpret(UInt8, vec(a)))
 # Julia's Bool is already a byte holding 0 or 1, which is MATLAB's logical representation.
 rawbytes(a::Array{Bool}) = collect(reinterpret(UInt8, vec(a)))
 
+matlab_class(::Type{Complex{T}}) where {T} = matlab_class(T)
 matlab_class(::Type{Float64}) = "double"
 matlab_class(::Type{Float32}) = "single"
 matlab_class(::Type{Bool}) = "logical"
 matlab_class(::Type{T}) where {T <: Integer} = lowercase(string(nameof(T)))
 
+const RealWritable = Union{
+    Float32, Float64, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64,
+}
+
 """
 The element types MATLAB has a class for. A wider whole number, such as `Int128`, has no
 MATLAB class, so a file holding one would name a class MATLAB cannot read.
 """
-const Writable = Union{
-    Bool, Float32, Float64,
-    Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64,
-}
+const Writable = Union{Bool, RealWritable, Complex{<:RealWritable}}
 
 """
 Attribute message marking an array with no elements. MATLAB stores the dimensions in place of
@@ -948,6 +970,12 @@ function addvalue!(w::MatWriter, parent::Int, name::String, a::AbstractArray)
 end
 
 """
+The pairs of `d`, sorted by name unless `d` keeps an order, as an `OrderedDict` does. The order a
+`Dict` gives says nothing, and may differ from one Julia version to the next.
+"""
+ordered(d::AbstractDict) = isordered(typeof(d)) ? d : sort!(collect(d); by = p -> String(first(p)))
+
+"""
 A dictionary becomes a MATLAB struct, one field per key. This is what MAT.jl and
 [`matread`](@ref) give back for a struct, so what they read can be written again.
 
@@ -958,14 +986,14 @@ function addvalue!(w::MatWriter, parent::Int, name::String, d::AbstractDict)
     # MATLAB writes a struct with no fields as an empty array holding its size, 1x1.
     isempty(d) && return addnode!(w, parent, emptynode(name, "struct", [1, 1]))
     i = addnode!(w, parent, groupnode(name, Vector{UInt8}[matlab_class_attribute("struct")]))
-    # The order a `Dict` gives its keys in says nothing, and may differ from one Julia version to
-    # the next. Other dictionaries, such as an `OrderedDict`, keep an order of their own.
-    fields = d isa Dict ? sort!(collect(d); by = p -> String(first(p))) : d
-    for (k, v) in fields
+    for (k, v) in ordered(d)
         addvalue!(w, i, String(k), v)
     end
     return i
 end
+
+addvalue!(::MatWriter, ::Int, ::String, x) =
+    error("cannot write a value of type ", typeof(x), ": it has no MATLAB form here")
 
 "Take out every node after the first `n`."
 function dropafter!(w::MatWriter, n::Int)
@@ -1180,7 +1208,7 @@ This cannot be used inside a small compiled program.
 """
 function matwrite(path::String, d::AbstractDict)
     w = MatWriter()
-    for (k, v) in d
+    for (k, v) in ordered(d)
         push!(w, String(k), v)
     end
     return matwrite(path, w)

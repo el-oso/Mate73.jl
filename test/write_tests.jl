@@ -268,8 +268,8 @@ end
 
     path = joinpath(mktempdir(), "out.mat")
     w = push!(MatWriter(), "a", (1.0, "b"))
-    @test_throws MethodError push!(w, "c", Any[1.0, Any[2.0, nothing]])
-    @test_throws MethodError push!(w, "s", Dict("x" => nothing))
+    @test_throws "cannot write a value of type Nothing" push!(w, "c", Any[1.0, Any[2.0, nothing]])
+    @test_throws "cannot write a value of type Nothing" push!(w, "s", Dict("x" => nothing))
     push!(w, "c", (3.0,))
     push!(w, "s", (x = 1.0,))
     matwrite(path, w)
@@ -296,7 +296,7 @@ end
     @test d["x"] == [2.0;;]
     @test d["c"] == Any["one";;] && d["l"] == "a" && d["r"] == ""
     @test [only(x) for x in d["m"]] == [1, 2]
-    @test d["e"] isa Vector{Dict{String, Any}} && isempty(d["e"])
+    @test d["e"] isa Vector{<:AbstractDict{String, Any}} && isempty(d["e"])
 end
 
 @testitem "writing over an open file leaves its reader intact" setup = [Fixtures] begin
@@ -368,4 +368,80 @@ end
     end
     @test length(MAT.matread(path)["many"]) == 4000
     @test length(matread(path)["toomany"]) == 5000
+end
+
+@testitem "complex arrays are written as MATLAB stores them" setup = [Fixtures] begin
+    using Mate73: matwrite, matread, matopen
+    import MAT
+
+    path = joinpath(mktempdir(), "z.mat")
+    noise = [complex(sin(i * j), cos(i + j)) for i in 1:300, j in 1:200]
+    for T in (ComplexF64, ComplexF32)
+        z = T[1 + 2im 3 - 4im; 0 -1im]
+        matwrite(path, "z" => z, "one" => T(1 - 2im), "big" => T.(noise), "e" => zeros(T, 0, 3))
+        d = matread(path)
+        @test d["z"] == z && eltype(d["z"]) == T
+        @test d["one"] == fill(T(1 - 2im), 1, 1)
+        @test d["big"] == T.(noise)
+        @test matread(matopen(path), "e", Matrix{T}) == zeros(T, 0, 3)
+        theirs = MAT.matread(path)
+        @test theirs["z"] == z && theirs["big"] == T.(noise) && theirs["one"] == T(1 - 2im)
+    end
+    for T in (Int8, UInt16, Int32, UInt64)
+        z = Complex{T}[1 + 2im 3 + 4im]
+        matwrite(path, "z" => z)
+        @test matread(path)["z"] == z && eltype(matread(path)["z"]) == Complex{T}
+    end
+    matwrite(path, "z" => Complex{Int32}[1 + 2im;;])
+    @test_throws "opposite signedness" matread(matopen(path), "z", Matrix{Complex{UInt32}})
+end
+
+@testitem "struct fields keep their order through a round trip" setup = [Fixtures] begin
+    using Mate73: matwrite, matread, matopen, matkeys
+    using HDF5
+
+    path = joinpath(mktempdir(), "o.mat")
+    matwrite(path, "s" => (zeta = 1.0, a = (y = 1.0, x = 2.0), mode = "m"))
+    copy = path * ".copy"
+    matwrite(copy, matread(path))
+    for p in (path, copy)
+        d = matread(p)
+        @test collect(keys(d["s"])) == ["zeta", "a", "mode"]
+        @test collect(keys(d["s"]["a"])) == ["y", "x"]
+        @test matkeys(matopen(p), "s") == ["zeta", "a", "mode"]
+    end
+
+    # MATLAB keeps the links sorted and the order apart; so does libhdf5 after an edit.
+    h5open(path, "r+") do h
+        HDF5.delete_object(h, "s/zeta")
+        HDF5.delete_object(h, "s/mode")
+        h["s/added"] = [1.0;;]
+        h["s/zeta"] = [1.0;;]
+    end
+    @test matkeys(matopen(path), "s") == ["zeta", "a", "added"]
+end
+
+@testitem "the HDF5 library can edit a written file" setup = [Fixtures] begin
+    using Mate73: matwrite, matread
+    using HDF5
+
+    path = joinpath(mktempdir(), "edit.mat")
+    matwrite(path, "b" => zeros(300, 300), "s" => (zeta = 1.0, a = "x"), "one" => 1.0, "gone" => 2.0)
+    h5open(path, "r+") do h
+        for i in 1:40
+            h["x$i"] = [Float64(i);;]
+            h["s/x$i"] = [Float64(i);;]
+        end
+        HDF5.delete_object(h, "gone")
+        for (name, part, value) in (("one", (1, 1), 5.0), ("b", (300, 2), 7.0))
+            d = h[name]
+            d[part...] = value
+            close(d)
+        end
+    end
+    d = matread(path)
+    @test sort(collect(keys(d))) == sort!(["b"; "s"; "one"; ["x$i" for i in 1:40]])
+    @test all(d["x$i"] == d["s"]["x$i"] == [i;;] for i in 1:40)
+    @test collect(keys(d["s"]))[1:2] == ["zeta", "a"] && d["s"]["a"] == "x"
+    @test d["one"] == [5.0;;] && d["b"][300, 2] == 7.0 && sum(d["b"]) == 7.0
 end

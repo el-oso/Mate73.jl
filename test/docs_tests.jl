@@ -63,7 +63,7 @@ end
         docfiles(dir)
         cd(dir) do
             f = matopen("results.mat")
-            @test matread("results.mat") isa Dict
+            @test matread("results.mat") isa AbstractDict
             @test matread(f, "A") == [1.0 3.0; 4.0 2.0]
             @test matread(f, "A", Matrix{Float64}) == [1.0 3.0; 4.0 2.0]
             @test matread("results.mat", "A", Matrix{Float64}) == [1.0 3.0; 4.0 2.0]
