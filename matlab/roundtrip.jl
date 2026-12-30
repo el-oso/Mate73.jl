@@ -85,7 +85,7 @@ function compare()
     want["cfg"] = merge(ours["cfg"], typeof(ours["cfg"])("extra" => "new"))
     want["text"] = "replaced"
     want["scalar"] = [3.0;;]
-    want["later"] = Any[[1.0;;] "b"]
+    want["later"] = reshape(Any[[1.0;;], "b"], 1, 2)
     want["tall"][3] = 77
     want["deep"][2:3, 5] = [8, 9]
     bad = [k for k in keys(want) if !(haskey(edited, k) && same(want[k], edited[k]))]
