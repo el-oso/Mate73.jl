@@ -288,6 +288,9 @@ function link_info_message()
     return v
 end
 
+"Attribute info message body: both indexes undefined, so the attributes are in the header."
+attribute_info_message() = link_info_message()
+
 # ── object headers ──────────────────────────────────────────────────────────
 
 "Bytes a version-2 object header message occupies, including its four-byte prologue."
@@ -346,6 +349,9 @@ function node_messages(w::MatWriter, i::Int, hdrs::Vector{Int}, data_addr::Int, 
             push!(messages, (11, pipeline_message(n.chunks.shape[end])))
         end
     end
+    # libhdf5 counts no attributes in a version-2 header without this message, though it finds
+    # them by name. MATLAB then ignores them, and reads text and logicals as plain numbers.
+    isempty(n.attributes) || push!(messages, (21, attribute_info_message()))
     for a in n.attributes
         push!(messages, (12, a))
     end

@@ -50,7 +50,7 @@ e.mixed = [zeros(100000, 1, 'uint16'); noise];
 d = load(fullfile(here, 'ours.mat'));
 names = fieldnames(e);
 assert(isequal(sort(names), sort(fieldnames(d))), 'the file holds different names');
-% Every difference is reported before stopping, since a run of this job is slow to repeat.
+% A difference stops the script only at its end, since a run of this job is slow to repeat.
 bad = 0;
 for n = 1:numel(names)
     want = e.(names{n});
@@ -60,10 +60,9 @@ for n = 1:numel(names)
         fprintf('DIFFERS %s: %s %s, not %s %s\n', names{n}, class(got), mat2str(size(got)), class(want), mat2str(size(want)));
     end
 end
-assert(bad == 0, '%d variables differ', bad);
 % `isequal` does not look at the order of fields.
 fprintf('fields of cfg, written as gain, mode, on, limits: %s\n', strjoin(fieldnames(d.cfg), ', '));
-fprintf('MATLAB %s reads all %d variables\n', version, numel(names));
+fprintf('MATLAB %s reads %d of %d variables as written\n', version, numel(names) - bad, numel(names));
 
 save(fullfile(here, 'theirs.mat'), '-struct', 'e', '-v7.3');
 
@@ -81,6 +80,8 @@ try
 catch err
     fprintf('names.mat does not load: %s\n', err.message);
 end
+
+assert(bad == 0, '%d variables differ', bad);
 
 % `isequal` takes 1, true and int32(1) for the same, so the classes are compared all the way down.
 function tf = same(a, b)

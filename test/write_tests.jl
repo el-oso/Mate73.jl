@@ -326,3 +326,20 @@ end
         end
     end
 end
+
+@testitem "libhdf5 counts the attributes of what this package writes" setup = [Fixtures] begin
+    using Mate73: matwrite
+    using HDF5
+
+    # MATLAB ignores attributes that are not counted, though every reader finds them by name.
+    path = joinpath(mktempdir(), "out.mat")
+    matwrite(
+        path, "t" => "text", "b" => [true false], "e" => zeros(0, 3), "x" => 1.0,
+        "s" => (a = 1.0,), "c" => (1.0, "b"), "big" => zeros(Bool, 1000, 1000),
+    )
+    count(o) = ccall((:H5Aget_num_attrs, HDF5.API.libhdf5), Cint, (Int64,), o.id)
+    h5open(path) do h
+        want = ["t" => 2, "b" => 2, "e" => 2, "x" => 1, "s" => 1, "c" => 1, "big" => 2]
+        @test [k => count(h[k]) for (k, _) in want] == want
+    end
+end
