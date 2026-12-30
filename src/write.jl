@@ -896,7 +896,10 @@ function refsgroup!(w::MatWriter)
     for c in w.nodes[ROOT].children
         w.nodes[c].name == REFS && return c
     end
-    return linknode!(w, ROOT, groupnode(REFS, Vector{UInt8}[]))
+    refs = linknode!(w, ROOT, groupnode(REFS, Vector{UInt8}[]))
+    # MATLAB looks for its shared empty array under this name when it adds a cell to the file.
+    addnode!(w, refs, emptynode("a", "canonical empty", [0, 0]))
+    return refs
 end
 
 """

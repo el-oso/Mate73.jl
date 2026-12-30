@@ -105,3 +105,10 @@ jobs:
           command: addpath('matlab'); check_ours
       - name: Read MATLAB's file with Mate73
         run: julia --project=. matlab/roundtrip.jl read
+      - name: Keep the files of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: matlab-files
+          path: matlab/*.mat
+          retention-days: 7

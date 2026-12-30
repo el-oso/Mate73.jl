@@ -151,7 +151,7 @@ end
         f = matopen(path)
         # The items a cell points at must still be reachable by name, or the file holds
         # objects no reader can walk to. It is not a variable, so it is not listed as one.
-        @test length(matkeys(f, "#refs#")) == 2
+        @test length(setdiff(matkeys(f, "#refs#"), ["a"])) == 2
         @test keys(f) == ["c"]
     end
 end
