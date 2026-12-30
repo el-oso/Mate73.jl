@@ -80,9 +80,13 @@ end
 Open a MATLAB `.mat` file of version 7.3 and read the list of variable names in it.
 """
 function matopen(path::String)
-    h5 = open_h5(path)
-    names, addrs = rootentries(h5)
-    return MatFile(h5, names, addrs, McosState[])
+    try
+        h5 = open_h5(path)
+        names, addrs = rootentries(h5)
+        return MatFile(h5, names, addrs, McosState[])
+    catch e
+        damaged(e)
+    end
 end
 
 """
@@ -258,6 +262,7 @@ function markat(
     )
     dims = matsize(f.h5, oi)
     lin = linearindex(subs, dims, part, path)
+    checkstored(f, oi, name, sizeof(MatRef))
     marks = Vector{MatRef}(undef, prod(dims))
     readvalues!(marks, f, oi, name)
     return marks[lin].addr
@@ -477,13 +482,13 @@ Give the names inside a group.
 - For an empty `path`, these are the variable names at the top level of the file, the same as
   [`keys`](@ref) gives, so the two names MATLAB keeps for itself are left out.
 
-The names come in file order. MATLAB may use a different order for the fields of a struct.
+The fields of a struct come in the order MATLAB shows them. Variables come in file order.
 """
 function matkeys(f::MatFile, key)
     (key isa String && isempty(key)) && return keys(f)
     oi = objinfo(f.h5, address(f, key))
     isobjectref(f, oi) && return objectkeys(f, oi)
-    return groupentries(f.h5, oi)[1]
+    return orderedentries(f.h5, oi)[1]
 end
 
 """
@@ -540,11 +545,11 @@ function matsize(h5::H5File, oi::ObjInfo)
         # An empty array stores its own dimensions as the dataset's contents, so that a
         # 0x3 keeps its shape rather than collapsing to 0x0.
         n = oi.nd >= 1 ? oi.dims[1] : 0
-        (oi.data_off >= 0 && oi.data_off + n * oi.dt_size <= length(h5.buf)) ||
+        (oi.data_off >= 0 && oi.dt_size > 0 && n <= (length(h5.buf) - oi.data_off) ÷ oi.dt_size) ||
             error("an empty array says it has ", n, " dimensions, which are not in the file")
         dims = Vector{Int}(undef, n)
         for k in 1:n
-            dims[k] = Int(readuint(h5.buf, oi.data_off + (k - 1) * oi.dt_size, oi.dt_size))
+            dims[k] = readint(h5.buf, oi.data_off + (k - 1) * oi.dt_size, oi.dt_size)
         end
         return dims
     end
@@ -561,6 +566,10 @@ end
 @inline dtclass(::Type{<:Integer}) = DT_FIXED
 @inline dtclass(::Type{<:Complex}) = DT_COMPOUND
 @inline dtclass(::Type{MatRef}) = DT_REFERENCE
+
+"The type of the two halves of a complex number, and any other type itself."
+@inline half(::Type{T}) where {T} = T
+@inline half(::Type{Complex{T}}) where {T} = T
 
 "What an HDF5 datatype class is called, so an error names it rather than numbering it."
 function classname(c::Int)
@@ -596,8 +605,8 @@ function checkdatatype(oi::ObjInfo, ::Type{T}, name::String) where {T}
             "-byte halves, not ", sizeof(R),
         )
     end
-    if want == DT_FIXED
-        oi.dt_signed == (T <: Signed) ||
+    if dtclass(half(T)) == DT_FIXED
+        oi.dt_signed == (half(T) <: Signed) ||
             error("variable \"", name, "\" has the opposite signedness to ", T)
     end
     # MATLAB stores logical and char as plain integers, so only the attribute separates them
@@ -628,7 +637,7 @@ end
 @inline readelem(::Type{Bool}, b::Vector{UInt8}, off::Int) = !iszero(readuint(b, off, 1))
 
 # An object reference is the address of another object header in the same file.
-@inline readelem(::Type{MatRef}, b::Vector{UInt8}, off::Int) = MatRef(Int(readuint(b, off, 8)))
+@inline readelem(::Type{MatRef}, b::Vector{UInt8}, off::Int) = MatRef(readint(b, off, 8))
 
 # A complex dataset is a compound of two members laid out real then imaginary, which is also
 # Julia's own layout, but reading the halves explicitly keeps this endian-correct.
@@ -644,7 +653,7 @@ A trailing dimension of 1 says nothing about the shape, and the HDF5 C library w
 1xN as 1xNx1. So a rank may be met by dropping trailing ones, and an `Nx1` may be read as a
 `Vector`. A leading 1 is a row, which MATLAB means, so it stays.
 """
-function rankfits(dims::NTuple{MAXRANK, Int}, nd::Int, N::Int)
+function rankfits(dims::Vector{Int}, nd::Int, N::Int)
     nd >= N || return false
     for k in (N + 1):nd
         isone(matdim(dims, k, nd)) || return false
@@ -656,9 +665,34 @@ end
 # then captured by a closure is boxed, and the box reads infer `Any`, which `--trim=safe`
 # rejects — the same shape whether the closure is `ntuple`'s or written by hand.
 function emptyarray(::Type{Array{T, N}}, dims::Vector{Int}, name::String) where {T, N}
-    length(dims) == N ||
-        error("empty variable \"", name, "\" has rank ", length(dims), ", not ", N)
+    n = length(dims)
+    # As in `rankfits`, dimensions of 1 past the ones asked for say nothing.
+    fits = n >= N
+    for k in (N + 1):n
+        fits &= isone(dims[k])
+    end
+    fits || error("empty variable \"", name, "\" has rank ", n, ", not ", N)
+    # The dimensions are the stored contents, so nothing else has checked them.
+    prod(dims) == 0 || error(
+        "variable \"", name, "\" is marked empty, but its dimensions hold ", prod(dims), " elements",
+    )
     return Array{T, N}(undef, ntuple(k -> dims[k], Val(N)))
+end
+
+"""
+Check the MATLAB class of an empty array against `T`. Its stored numbers are its dimensions, so
+the class is the only thing that says what it is an empty array of.
+"""
+function checkemptyclass(oi::ObjInfo, ::Type{T}, name::String) where {T}
+    # A "canonical empty" is the `[]` MATLAB shares between the unset items of cells.
+    (oi.mclass == matlab_class(real(T)) || oi.mclass == "canonical empty") ||
+        error("empty variable \"", name, "\" is a MATLAB ", oi.mclass, ", not ", matlab_class(real(T)))
+    return nothing
+end
+function checkemptyclass(oi::ObjInfo, ::Type{MatRef}, name::String)
+    (oi.mclass == "cell" || oi.mclass == "struct") ||
+        error("empty variable \"", name, "\" is a MATLAB ", oi.mclass, ", not a cell array")
+    return nothing
 end
 
 """
@@ -706,7 +740,10 @@ function readplain(f::MatFile, key, ::Type{Array{T, N}}) where {T, N}
         "variable \"", name, "\" is a struct, not an array; read one field of it instead",
     )
 
-    oi.mempty && return emptyarray(Array{T, N}, matsize(f.h5, oi), name)
+    if oi.mempty
+        checkemptyclass(oi, T, name)
+        return emptyarray(Array{T, N}, matsize(f.h5, oi), name)
+    end
 
     rankfits(oi.dims, oi.nd, N) ||
         error("variable \"", name, "\" has rank ", oi.nd, ", not ", N)
@@ -720,39 +757,66 @@ class stored as one type and returned as another — `char`, held as code units 
 layout handling without going through the datatype checks a second time.
 """
 function readvalues(f::MatFile, oi::ObjInfo, name::String, ::Type{Array{T, N}}) where {T, N}
+    checkstored(f, oi, name, sizeof(T))
     out = Array{T, N}(undef, ntuple(k -> matdim(oi.dims, k, oi.nd), Val(N)))
     return readvalues!(out, f, oi, name)
 end
 
 """
-Fill `out` with the elements of a dataset, in the order they are stored.
+Check that the file can hold the elements a dataset claims, of `sz` bytes each. Call it before
+making room for them: the claimed size of a damaged one can be anything.
+"""
+function checkstored(f::MatFile, oi::ObjInfo, name::String, sz::Int)
+    # Callers that skip the class checks, such as the subsystem, still may not read elements
+    # at the wrong width: every later step would be reading from the wrong place.
+    oi.dt_size == sz || error(
+        "variable \"", name, "\" stores ", oi.dt_size, "-byte elements, not ", sz,
+    )
+    for k in 1:oi.nd
+        iszero(oi.dims[k]) && return nothing
+    end
+    if oi.layout != LAYOUT_CHUNKED
+        (oi.layout == LAYOUT_COMPACT || oi.layout == LAYOUT_CONTIGUOUS) ||
+            error("variable \"", name, "\" has no readable data layout")
+        oi.data_off >= 0 || error("variable \"", name, "\" has no allocated storage")
+    end
+    # Chunks that were never written take no space, so only memory limits a chunked dataset.
+    room = oi.layout == LAYOUT_CHUNKED ? Int(min(Sys.total_memory(), typemax(Int))) : oi.data_size
+    n = sz
+    for k in 1:oi.nd
+        n <= room ÷ oi.dims[k] || error(
+            "variable \"", name, "\" is larger than ",
+            oi.layout == LAYOUT_CHUNKED ? "this computer's memory" : "the data stored for it",
+        )
+        n *= oi.dims[k]
+    end
+    n <= room || error("stored extent is shorter than the dataspace")
+    oi.layout == LAYOUT_CHUNKED || n <= length(f.h5.buf) - oi.data_off ||
+        error("data extends past the end of the file")
+    return nothing
+end
+
+"""
+Fill `out` with the elements of a dataset, in the order they are stored. `checkstored` must have
+passed.
 
 `out` holds one element for each the dataset holds and is filled through linear indexing, so
 its own shape is its caller's business: a flat `Vector` is as good as an array of the rank the
 file gives.
 """
 function readvalues!(out::Array{T}, f::MatFile, oi::ObjInfo, name::String) where {T}
-    # Callers that skip the class checks, such as the subsystem, still may not read elements
-    # at the wrong width: every later step would be reading from the wrong place.
-    oi.dt_size == sizeof(T) || error(
-        "variable \"", name, "\" stores ", oi.dt_size, "-byte elements, not ", sizeof(T),
-    )
     # Nothing to read, and a writer may give such a dataset no storage at all, as MAT.jl does
     # for an empty cell.
     isempty(out) && return out
 
     if oi.layout == LAYOUT_CHUNKED
-        oi.chunk_btree >= 0 || error("variable \"", name, "\" is chunked but has no chunk index")
-        return readchunked!(out, f.h5, oi)
+        try
+            return readchunked!(out, f.h5, oi)
+        catch e
+            damaged(e)
+        end
     end
-    (oi.layout == LAYOUT_COMPACT || oi.layout == LAYOUT_CONTIGUOUS) ||
-        error("variable \"", name, "\" has no readable data layout")
-    oi.data_off >= 0 || error("variable \"", name, "\" has no allocated storage")
-
     sz = sizeof(T)
-    n = length(out)
-    oi.data_size >= n * sz || error("stored extent is shorter than the dataspace")
-    oi.data_off + n * sz <= length(f.h5.buf) || error("data extends past the end of the file")
     b = f.h5.buf
     off = oi.data_off
     for i in eachindex(out)
@@ -860,17 +924,12 @@ function matread(f::MatFile, key, ::Type{String})
         "variable \"", name, "\" is not a 1xN char array; it has rank ", length(dims),
         " and first dimension ", dims[1]
     )
-    b = f.h5.buf
-    off = oi.data_off
-    oi.data_off >= 0 || error("variable \"", name, "\" has no allocated storage")
     if oi.dt_size == 1
-        return String(b[(off + 1):(off + n)])
+        checkstored(f, oi, name, 1)
+        return String(readvalues!(Vector{UInt8}(undef, n), f, oi, name))
     elseif oi.dt_size == 2
-        units = Vector{UInt16}(undef, n)
-        for i in 1:n
-            units[i] = unsafe_trunc(UInt16, readuint(b, off + (i - 1) * 2, 2))
-        end
-        return transcode(String, units)
+        checkstored(f, oi, name, 2)
+        return transcode(String, readvalues!(Vector{UInt16}(undef, n), f, oi, name))
     end
     return error("variable \"", name, "\" stores ", oi.dt_size, "-byte characters")
 end

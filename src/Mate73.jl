@@ -18,14 +18,16 @@ module Mate73
 
 using Mmap
 using Dates: DateTime, Millisecond
-using ChunkCodecLibZlib: ZlibDecodeOptions
-using ChunkCodecLibZlib.ChunkCodecCore: try_decode!, is_size
+using OrderedCollections: OrderedDict, isordered
+using ChunkCodecLibZlib: ZlibDecodeOptions, ZlibEncodeOptions
+using ChunkCodecLibZlib.ChunkCodecCore: DecodingError, try_decode!, try_encode!, is_size
 
 export matopen, matread, matref, matsize, matclass, matkeys, matobjectclass, MatClass, MatRef,
     matwrite, MatWriter, @matload, matstructs, @matstructs, tostruct
 
 include("lookup3.jl")
 include("hdf5.jl")
+include("dense.jl")
 include("chunked.jl")
 include("mcos.jl")
 include("read.jl")

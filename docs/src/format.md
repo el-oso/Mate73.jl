@@ -21,7 +21,7 @@ back.
 | empty arrays | the shape stays, so a `0x3` stays `0x3` | yes |
 | `cell` | `Array{MatRef,N}`, one mark for each item | yes, from a `Tuple` or an `Array{Any,N}` |
 | `struct` | fields by path; `matkeys` gives the names | yes, from a `NamedTuple` or a `Dict` |
-| complex numbers | `Array{Complex{T},N}` | no |
+| complex numbers | `Array{Complex{T},N}` | yes |
 | `char`, any shape | `Array{Char,N}`, as 16-bit units | yes |
 | struct arrays | each field is an `Array{MatRef,N}` | as a cell array of structs |
 | `datetime` | `Array{DateTime,N}` | no |
@@ -223,10 +223,10 @@ stops. Neither case is a silent success.
 |---|---|---|
 | Superblock | version 0 | version 2 |
 | Object headers | version 1 | version 2 |
-| Groups | local heap and a version 1 tree | link messages |
+| Groups | local heap and a version 1 tree | link messages, in a heap past 8 of them |
 
 MATLAB writes the left column. The HDF5 C library writes the right column. HDF5.jl, MAT.jl and
-this package all write the right column. MATLAB reads both.
+this package all write the right column. This package never uses the heap. MATLAB reads both.
 
 The bytes of an array sit in one of 3 layouts:
 
@@ -246,7 +246,8 @@ deflate and shuffle filters.
 - superblock version 2
 - version 2 object headers
 - a root group made of link messages
-- arrays in one block each, with no compression
+- arrays in one block each, or in blocks of about 64 KB compressed with deflate, when that is
+  smaller; each block is also shuffled first where that helps
 - the `MATLAB_` notes beside each array
 
 Version 2 parts each carry a running total of their own bytes. The HDF5 C library checks these
@@ -283,13 +284,18 @@ A cell holds no values. It holds the address of each item, as a library catalogu
 shelf number. The items themselves are written in a hidden entry named `#refs#`, which is where
 MATLAB puts them too. An item must be linked under some name, or nothing could walk to it.
 
-This package does not compress. Files are therefore larger than the files MATLAB writes.
+Large arrays are compressed when that makes them smaller. To write larger files faster, use
+`MatWriter(compress = false)`.
+
+A name must be a letter, then letters, digits and underscores. A field name may also start with an
+underscore. Any other name stops with an error.
 
 ### Writing back what you read
 
 **A `Dict` becomes a struct. Any other array, such as `Array{Any}`, becomes a cell array of
-the same shape.** These are what `matread(path)` and MAT.jl give back, so a whole file read
-either way can be written again:
+the same shape.** These are what `matread(path)` and MAT.jl give back, so a file read either way
+can be written again, unless it holds something from the table above that is not written, such as a
+`datetime`:
 
 ```julia
 matwrite("copy.mat", matread("original.mat"))
@@ -298,7 +304,7 @@ matwrite("copy.mat", MAT.matread("original.mat"))
 
 | you give | MATLAB sees |
 |---|---|
-| an `AbstractDict` | a struct, one field per key |
+| an `AbstractDict` | a struct, one field per key; the fields of a plain `Dict` are sorted by name |
 | any other array, such as `Array{Any}` | a cell array of the same shape |
 | a `Char` or an `Array{Char}` | text, keeping its shape |
 | a range, a view or a `BitArray` | an array of the matching type |
@@ -334,19 +340,18 @@ jldopen(f -> matwrite("data.mat", f), "data.jld2")
 | anything `matwrite` takes | the same as `matwrite` |
 
 The Julia type of a struct is lost; only its fields are written. A value with no MATLAB form,
-such as `nothing` or a complex number, stops with an error that says where it is, as in
-`cannot write cfg.z(1): ComplexF64 has no MATLAB form`, rather than being left out.
+such as `nothing` or an `Int128`, stops with an error that says where it is, as in
+`cannot write cfg.z(1): Int128 has no MATLAB form`, rather than being left out.
 
 ## Where the package stops
 
-**Read this part first: two limits give you an answer that is not the one you asked for.**
+**Read this part first: two limits can give you an answer that is not the one you expect.**
 
 Everything else on this page either works or stops with an error. These 2 do neither.
 
-**The order of struct fields.** `matkeys` gives the names in the order the file holds them.
-MATLAB may show them in another order. Every name is right and every value is right. Only the
-order can differ. MATLAB keeps its own order in a note named `MATLAB_fields`, which sits in a
-part of the file this package does not read.
+**The order of more than 4000 struct fields.** A struct keeps the order of its fields, both when
+written and when read. One with more than 4000 fields is written without it, so MATLAB lists them
+alphabetically.
 
 **Arrays of objects.** One variable can stand for many objects. This package uses the first
 one. `matobjectclass`, `matkeys` and every property path describe that first object, and say
@@ -379,12 +384,10 @@ MATLAB stored.
 
 Nothing here is a decision against the feature. It is work not done.
 
-- **Writing** complex numbers, `datetime`, `string` or `categorical`. All of these read.
+- **Writing** `datetime`, `string` or `categorical`. All of these read.
 - **Writing struct arrays, tables and objects as themselves.** They are written in the simpler
   form above, so MATLAB reads a cell array or a struct in their place.
 - **Writing sparse arrays as sparse.** A sparse array is written as a full one.
-- **Compression on write.** Every array goes in one block, so a file is larger than the one
-  MATLAB writes for the same data.
 - **The row names of a table.** Only the columns are read.
 - **The value a class gives a property in its own definition.** An object that never set the
   property lists no property at all.
@@ -398,10 +401,11 @@ So sparse support has to arrive as an optional dependency, off the path every ot
 ### Limits of the reader itself
 
 The package reads the shapes MATLAB writes. Another tool can write HDF5 that MATLAB never
-would, and those stop with an error: fractal heap groups, superblock versions 1 and 3, data
-layout version 4, shared header messages, and filters other than deflate and shuffle.
+would, and those stop with an error: superblock version 1, data layout versions from 4 on, shared
+header messages, and filters other than deflate and shuffle.
 
-Two limits are fixed in the code: 8 dimensions for one array, and 4 filters for one array.
+Two limits are fixed in the code: 32 dimensions for one array, which is also HDF5's own, and 4
+filters for one array.
 MATLAB stays far below both.
 
 MATLAB keeps 2 names for itself, `#refs#` and `#subsystem#`. They hold the contents of cells

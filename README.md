@@ -223,6 +223,8 @@ When you give the type, the package does 3 checks against the file:
 2. the width in bytes
 3. the sign, for whole numbers
 
+An empty array has no numbers to check, so its MATLAB class is compared with the type instead.
+
 If a check fails, the package stops with an error. It does not read the bytes as the wrong
 type.
 
@@ -250,7 +252,7 @@ back.
 | empty arrays | the shape stays, such as `0x3` | yes |
 | `cell` | `Array{MatRef,N}`, one mark for each item | yes, from a `Tuple` or an `Array{Any,N}` |
 | `struct` | fields by path; `matkeys` gives the names | yes, from a `NamedTuple` or a `Dict` |
-| complex numbers | `Array{Complex{T},N}` | no |
+| complex numbers | `Array{Complex{T},N}` | yes |
 | `char`, any shape | `Array{Char,N}` | yes |
 | struct arrays | each field is an `Array{MatRef,N}` | as a cell array of structs |
 | `datetime` | `Array{DateTime,N}` | no |
@@ -399,13 +401,18 @@ v = @matload "out.mat" begin
 end
 ```
 
-The package does not compress. Files are therefore larger than the files MATLAB writes.
+Large arrays are compressed when that makes them smaller. To write larger files faster, use
+`MatWriter(compress = false)`.
+
+A name must be a letter, then letters, digits and underscores. A field name may also start with an
+underscore. Any other name stops with an error.
 
 ### Writing back what you read
 
 **A `Dict` becomes a struct. Any other array, such as `Array{Any}`, becomes a cell array of
-the same shape.** These are what `matread(path)` and MAT.jl give back, so a whole file read
-either way can be written again:
+the same shape.** These are what `matread(path)` and MAT.jl give back, so a file read either way
+can be written again, unless it holds something from the table above that is not written, such as a
+`datetime`:
 
 ```julia
 matwrite("copy.mat", matread("original.mat"))
@@ -414,7 +421,7 @@ matwrite("copy.mat", MAT.matread("original.mat"))
 
 | you give | MATLAB sees |
 |---|---|
-| an `AbstractDict` | a struct, one field per key |
+| an `AbstractDict` | a struct, one field per key; the fields of a plain `Dict` are sorted by name |
 | any other array, such as `Array{Any}` | a cell array of the same shape |
 | a `Char` or an `Array{Char}` | text, keeping its shape |
 | a range, a view or a `BitArray` | an array of the matching type |
@@ -450,18 +457,18 @@ jldopen(f -> matwrite("data.mat", f), "data.jld2")
 | anything `matwrite` takes | the same as `matwrite` |
 
 The Julia type of a struct is lost; only its fields are written. A value with no MATLAB form,
-such as `nothing` or a complex number, stops with an error that says where it is, as in
-`cannot write cfg.z(1): ComplexF64 has no MATLAB form`, rather than being left out.
+such as `nothing` or an `Int128`, stops with an error that says where it is, as in
+`cannot write cfg.z(1): Int128 has no MATLAB form`, rather than being left out.
 
 ## Where the package stops
 
-**Read this part first: two limits give you an answer that is not the one you asked for.**
+**Read this part first: two limits can give you an answer that is not the one you expect.**
 
 Everything else here either works or stops with an error. These 2 do neither.
 
-**The order of struct fields.** `matkeys` gives the names in the order the file holds them.
-MATLAB may show them in another order. Every name is right and every value is right. Only the
-order can differ.
+**The order of more than 4000 struct fields.** A struct keeps the order of its fields, both when
+written and when read. One with more than 4000 fields is written without it, so MATLAB lists them
+alphabetically.
 
 **Arrays of objects.** One variable can stand for many objects. This package uses the first
 one. `matobjectclass`, `matkeys` and every property path describe that first object, and say
@@ -485,11 +492,10 @@ one here.
 
 ### What is not built yet
 
-- **Writing** complex numbers, `datetime`, `string` or `categorical`. All of these read.
+- **Writing** `datetime`, `string` or `categorical`. All of these read.
 - **Writing struct arrays, tables and objects as themselves.** They are written in the simpler
   form above, so MATLAB reads a cell array or a struct in their place.
 - **Writing sparse arrays as sparse.** A sparse array is written as a full one.
-- **Compression on write.** Every array goes in one block, so files are larger than MATLAB's.
 - **The row names of a table.** Only the columns are read.
 - **The value a class gives a property in its own definition.** An object that never set the
   property lists no property at all.
@@ -497,8 +503,8 @@ one here.
   code.
 
 The package reads the shapes MATLAB writes. HDF5 that MATLAB would never write stops with an
-error: fractal heap groups, superblock versions 1 and 3, data layout version 4, shared header
-messages, and filters other than deflate and shuffle.
+error: superblock version 1, data layout versions from 4 on, shared header messages, and filters
+other than deflate and shuffle.
 
 MATLAB keeps 2 names for itself, `#refs#` and `#subsystem#`. They hold the contents of cells
 and the object tables, so they are parts of other variables rather than variables of their
@@ -514,8 +520,12 @@ The tests use MAT.jl. That package reads through the HDF5 C library. It shares n
 this one. The test files come from MATLAB itself.
 
 Files that this package writes are read back through the same C library. That library checks
-the internal totals in the file. A bad file fails there. A file cannot pass by being wrong in
-the same way twice.
+the internal totals in the file. It does not check the label MATLAB looks for in front, so it
+can read a file that MATLAB refuses.
+
+MATLAB itself therefore reads a written file too, in the build service, and compares every
+value. It then saves the same values, and this package must read that file the same way. The
+scripts are in `matlab/`.
 
 ## How this package was written
 

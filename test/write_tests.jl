@@ -55,6 +55,9 @@ end
         matwrite(path, "x" => [1.0])
         bytes = read(path)
         @test startswith(String(bytes[1:20]), "MATLAB 7.3 MAT-file")
+        # Version 0x0200 and the endian mark, which MATLAB recognizes the format by. Neither
+        # libhdf5 nor MAT.jl needs them, so reading the file back does not cover them.
+        @test bytes[125:128] == UInt8[0x00, 0x02, 0x49, 0x4d]
         # The HDF5 signature sits after the user block, which is what makes the banner legal.
         @test bytes[513:520] == UInt8[0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a]
     end
@@ -148,7 +151,7 @@ end
         f = matopen(path)
         # The items a cell points at must still be reachable by name, or the file holds
         # objects no reader can walk to. It is not a variable, so it is not listed as one.
-        @test length(matkeys(f, "#refs#")) == 2
+        @test length(setdiff(matkeys(f, "#refs#"), ["a"])) == 2
         @test keys(f) == ["c"]
     end
 end
@@ -241,4 +244,204 @@ end
         @test t["a"] == [1.0, 2.0]
         @test t["b"] == [3.0, 4.0]
     end
+end
+
+@testitem "names MATLAB cannot use are refused" setup = [Fixtures] begin
+    using Mate73: matwrite, MatWriter
+
+    for name in ("1x", "a b", "a-b", "ü", "a\0b")
+        @test_throws "cannot be a name" push!(MatWriter(), name, 1.0)
+        @test_throws "cannot be a name" push!(MatWriter(), "s", Dict(name => 1.0))
+    end
+    @test_throws "cannot be a name" push!(MatWriter(), "s", Dict("#refs#" => 1.0))
+    @test_throws "cannot be a name" push!(MatWriter(), "_x", 1.0)
+    push!(MatWriter(), "s", Dict("_x" => 1.0))
+    @test_throws "needs a name" push!(MatWriter(), "", 1.0)
+    path = joinpath(mktempdir(), "long.mat")
+    @test_throws "does not fit" matwrite(path, "x"^65535 => 1.0)
+    @test !isfile(path)
+end
+
+@testitem "a value that cannot be written leaves the writer as it was" setup = [Fixtures] begin
+    using Mate73: matwrite, MatWriter, matread
+    import MAT
+
+    path = joinpath(mktempdir(), "out.mat")
+    w = push!(MatWriter(), "a", (1.0, "b"))
+    @test_throws "cannot write a value of type Nothing" push!(w, "c", Any[1.0, Any[2.0, nothing]])
+    @test_throws "cannot write a value of type Nothing" push!(w, "s", Dict("x" => nothing))
+    push!(w, "c", (3.0,))
+    push!(w, "s", (x = 1.0,))
+    matwrite(path, w)
+    for d in (matread(path), MAT.matread(path))
+        @test sort(collect(keys(d))) == ["a", "c", "s"]
+        @test only(d["c"])[1] == 3.0
+    end
+end
+
+@testitem "structs without fields and arrays without dimensions" setup = [Fixtures] begin
+    using Mate73: matwrite, matread
+    import MAT
+
+    path = joinpath(mktempdir(), "out.mat")
+    none = Dict{String, Any}()
+    matwrite(
+        path, "s" => (;), "t" => (a = (;),), "x" => fill(2.0), "e" => Dict{String, Any}[],
+        "c" => fill!(Array{Any, 0}(undef), "one"), "l" => fill('a'), "m" => Union{Float64, Int}[1.0, 2],
+        "r" => Matrix{Char}(undef, 1, 0),
+    )
+    @test MAT.matread(path)["t"]["a"] == none
+    d = matread(path)
+    @test d["s"] == none && d["t"]["a"] == none
+    @test d["x"] == [2.0;;]
+    @test d["c"] == Any["one";;] && d["l"] == "a" && d["r"] == ""
+    @test [only(x) for x in d["m"]] == [1, 2]
+    @test d["e"] isa Vector{<:AbstractDict{String, Any}} && isempty(d["e"])
+end
+
+@testitem "writing over an open file leaves its reader intact" setup = [Fixtures] begin
+    using Mate73: matwrite, matopen, matread
+
+    path = joinpath(mktempdir(), "out.mat")
+    matwrite(path, "a" => ones(100, 100))
+    f = matopen(path)
+    matwrite(path, "b" => 1.0)
+    @test matread(f, "a") == ones(100, 100)
+    @test collect(keys(matread(path))) == ["b"]
+    @test readdir(dirname(path)) == ["out.mat"]
+
+    if !Sys.iswindows()
+        chmod(path, 0o600)
+        link = joinpath(dirname(path), "link.mat")
+        symlink(path, link)
+        matwrite(link, "c" => 1.0)
+        @test islink(link)
+        @test filemode(path) & 0o777 == 0o600
+        @test collect(keys(matread(path))) == ["c"]
+        # Root may write to a read-only file, so there is nothing to refuse it.
+        chmod(path, 0o400)
+        if ccall(:geteuid, Cuint, ()) > 0
+            @test_throws SystemError matwrite(path, "d" => 1.0)
+            @test collect(keys(matread(path))) == ["c"]
+        end
+    end
+end
+
+@testitem "libhdf5 counts the attributes of what this package writes" setup = [Fixtures] begin
+    using Mate73: matwrite
+    using HDF5
+
+    # MATLAB ignores attributes that are not counted, though every reader finds them by name.
+    path = joinpath(mktempdir(), "out.mat")
+    matwrite(
+        path, "t" => "text", "b" => [true false], "e" => zeros(0, 3), "x" => 1.0,
+        "s" => (a = 1.0,), "c" => (1.0, "b"), "big" => zeros(Bool, 1000, 1000),
+    )
+    count(o) = ccall((:H5Aget_num_attrs, HDF5.API.libhdf5), Cint, (Int64,), o.id)
+    h5open(path) do h
+        want = ["t" => 2, "b" => 2, "e" => 2, "x" => 1, "s" => 2, "c" => 1, "big" => 2]
+        @test [k => count(h[k]) for (k, _) in want] == want
+    end
+end
+
+@testitem "the order of struct fields is written" setup = [Fixtures] begin
+    using Mate73: matwrite, matread
+    using HDF5
+    import MAT
+
+    fields(o) = join.(read(attributes(o)["MATLAB_fields"]))
+    path = joinpath(mktempdir(), "out.mat")
+    names = sort!(["f$(i)_" * "x"^(i % 30) for i in 1:4000])      # several heap collections
+    matwrite(
+        path, "s" => (zeta = 1.0, a = (y = 1.0, x = 2.0), mode = "m"), "many" => Dict(k => 1.0 for k in names),
+        "d" => Dict("c" => 1.0, "a" => 2.0, "b" => 3.0),
+        "c" => Any[(q = 1.0, p = Float64(i)) for i in 1:3000],
+        "toomany" => Dict("v$i" => 1.0 for i in 1:5000),
+    )
+    h5open(path) do h
+        @test fields(h["s"]) == ["zeta", "a", "mode"]
+        @test fields(h["s/a"]) == ["y", "x"]
+        @test fields(h["d"]) == ["a", "b", "c"]
+        @test fields(h["many"]) == names
+        @test all(fields(h[r]) == ["q", "p"] for r in read(h["c"], HDF5.Reference))
+        @test !haskey(attributes(h["toomany"]), "MATLAB_fields")
+    end
+    @test length(MAT.matread(path)["many"]) == 4000
+    @test length(matread(path)["toomany"]) == 5000
+end
+
+@testitem "complex arrays are written as MATLAB stores them" setup = [Fixtures] begin
+    using Mate73: matwrite, matread, matopen
+    import MAT
+
+    path = joinpath(mktempdir(), "z.mat")
+    noise = [complex(sin(i * j), cos(i + j)) for i in 1:300, j in 1:200]
+    for T in (ComplexF64, ComplexF32)
+        z = T[1 + 2im 3 - 4im; 0 -1im]
+        matwrite(path, "z" => z, "one" => T(1 - 2im), "big" => T.(noise), "e" => zeros(T, 0, 3))
+        d = matread(path)
+        @test d["z"] == z && eltype(d["z"]) == T
+        @test d["one"] == fill(T(1 - 2im), 1, 1)
+        @test d["big"] == T.(noise)
+        @test matread(matopen(path), "e", Matrix{T}) == zeros(T, 0, 3)
+        theirs = MAT.matread(path)
+        @test theirs["z"] == z && theirs["big"] == T.(noise) && theirs["one"] == T(1 - 2im)
+    end
+    for T in (Int8, UInt16, Int32, UInt64)
+        z = Complex{T}[1 + 2im 3 + 4im]
+        matwrite(path, "z" => z)
+        @test matread(path)["z"] == z && eltype(matread(path)["z"]) == Complex{T}
+    end
+    matwrite(path, "z" => Complex{Int32}[1 + 2im;;])
+    @test_throws "opposite signedness" matread(matopen(path), "z", Matrix{Complex{UInt32}})
+end
+
+@testitem "struct fields keep their order through a round trip" setup = [Fixtures] begin
+    using Mate73: matwrite, matread, matopen, matkeys
+    using HDF5
+
+    path = joinpath(mktempdir(), "o.mat")
+    matwrite(path, "s" => (zeta = 1.0, a = (y = 1.0, x = 2.0), mode = "m"))
+    copy = path * ".copy"
+    matwrite(copy, matread(path))
+    for p in (path, copy)
+        d = matread(p)
+        @test collect(keys(d["s"])) == ["zeta", "a", "mode"]
+        @test collect(keys(d["s"]["a"])) == ["y", "x"]
+        @test matkeys(matopen(p), "s") == ["zeta", "a", "mode"]
+    end
+
+    # MATLAB keeps the links sorted and the order apart; so does libhdf5 after an edit.
+    h5open(path, "r+") do h
+        HDF5.delete_object(h, "s/zeta")
+        HDF5.delete_object(h, "s/mode")
+        h["s/added"] = [1.0;;]
+        h["s/zeta"] = [1.0;;]
+    end
+    @test matkeys(matopen(path), "s") == ["zeta", "a", "added"]
+end
+
+@testitem "the HDF5 library can edit a written file" setup = [Fixtures] begin
+    using Mate73: matwrite, matread
+    using HDF5
+
+    path = joinpath(mktempdir(), "edit.mat")
+    matwrite(path, "b" => zeros(300, 300), "s" => (zeta = 1.0, a = "x"), "one" => 1.0, "gone" => 2.0)
+    h5open(path, "r+") do h
+        for i in 1:40
+            h["x$i"] = [Float64(i);;]
+            h["s/x$i"] = [Float64(i);;]
+        end
+        HDF5.delete_object(h, "gone")
+        for (name, part, value) in (("one", (1, 1), 5.0), ("b", (300, 2), 7.0))
+            d = h[name]
+            d[part...] = value
+            close(d)
+        end
+    end
+    d = matread(path)
+    @test sort(collect(keys(d))) == sort!(["b"; "s"; "one"; ["x$i" for i in 1:40]])
+    @test all(d["x$i"] == d["s"]["x$i"] == [i;;] for i in 1:40)
+    @test collect(keys(d["s"]))[1:2] == ["zeta", "a"] && d["s"]["a"] == "x"
+    @test d["one"] == [5.0;;] && d["b"][300, 2] == 7.0 && sum(d["b"]) == 7.0
 end

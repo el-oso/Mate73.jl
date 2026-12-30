@@ -31,7 +31,7 @@ end
 @testitem "a struct reads as a Dict" setup = [Fixtures] begin
     f = matopen(fixture("struct.mat"))
     s = matread(f, "s")
-    @test s isa Dict{String, Any}
+    @test s isa AbstractDict{String, Any}
     @test sort(collect(keys(s))) == ["a", "b", "c"]
     @test s["a"] == fill(1.0, 1, 1)
 end
@@ -49,7 +49,7 @@ end
 @testitem "an object reads as a Dict of its properties" setup = [Fixtures] begin
     f = matopen(fixture("user_defined_classdefs.mat"))
     o = matread(f, "obj_with_vals")
-    @test o isa Dict{String, Any}
+    @test o isa AbstractDict{String, Any}
     @test sort(collect(keys(o))) == ["a", "b", "c"]
     @test o["a"] == fill(10.0, 1, 1)
 

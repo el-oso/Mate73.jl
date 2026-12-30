@@ -11,8 +11,9 @@
 # https://github.com/foreverallama/matio/blob/main/docs/subsystem_data_format.md
 # Fields whose meaning is still unknown are read past rather than interpreted.
 
-"The version this parser understands. MATLAB has written 4 since the format appeared."
-const MCOS_VERSION = 4
+# The versions this parser understands. They differ in what follows the property values in the
+# subsystem's cell array, which is not read, and not in the tables or in where the values start.
+const MCOS_VERSIONS = 2:4
 
 "Every MATLAB object variable begins with this tag in place of data."
 const MCOS_IDENTIFIER = 0xdd000000
@@ -48,7 +49,7 @@ struct McosState
     tables::McosTables
 end
 
-@inline mcosword(blob::Vector{UInt8}, i::Int) = Int(readuint(blob, 4i, 4))
+@inline mcosword(blob::Vector{UInt8}, i::Int) = readint(blob, 4i, 4)
 
 "Names are NUL-terminated and run from the end of the header to the first region."
 function mcos_names(blob::Vector{UInt8}, first_region::Int, count::Int)
@@ -112,14 +113,16 @@ end
 function mcos_tables(blob::Vector{UInt8})
     length(blob) >= 40 || error("the subsystem metadata block is too short to hold a header")
     version = mcosword(blob, 0)
-    version == MCOS_VERSION ||
-        error("unsupported MATLAB object metadata version ", version, "; only ", MCOS_VERSION, " is read")
+    version in MCOS_VERSIONS ||
+        error("unsupported MATLAB object metadata version ", version, "; only 2 to 4 are read")
     ncount = mcosword(blob, 1)
     offsets = [mcosword(blob, 1 + k) for k in 1:8]
     # The regions follow one another in order. A region that ran backwards or past the end
     # would read as empty tables, and every lookup after that would report a missing name
     # rather than a damaged file.
     for k in 1:8
+        # Versions before 4 have no last regions, and give 0 for where they are.
+        (k > 6 && iszero(offsets[k])) && continue
         offsets[k] >= 40 ||
             error("the subsystem metadata puts region ", k, " inside its own header")
         offsets[k] <= length(blob) ||
@@ -188,7 +191,13 @@ end
 
 "The subsystem, parsed on first use."
 function mcos(f)
-    isempty(f.mcos) && push!(f.mcos, readmcos(f))
+    if isempty(f.mcos)
+        try
+            push!(f.mcos, readmcos(f))
+        catch e
+            damaged(e)
+        end
+    end
     return f.mcos[1]
 end
 
@@ -201,6 +210,7 @@ function mcos_classname(t::McosTables, classid::Int)
     name = atid(t.class_name, classid)
     iszero(name) && return ""
     ns = atid(t.class_namespace, classid)
+    max(name, ns) <= length(t.names) || error("this file is damaged: the name of a class is missing")
     return iszero(ns) ? t.names[name] : string(t.names[ns], ".", t.names[name])
 end
 
@@ -217,9 +227,11 @@ function mcos_objectids(v::Vector{UInt32})
     length(v) >= 3 || return Int[]
     v[1] == MCOS_IDENTIFIER || return Int[]
     nd = Int(v[2])
+    nd <= length(v) - 3 || return Int[]
     n = 1
     for k in 1:nd
         n *= Int(v[2 + k])
+        n < length(v) || return Int[]
     end
     first = 3 + nd
     last = first + n - 1

@@ -70,8 +70,8 @@ end
 @testitem "a value with no MATLAB form stops and says where it is" setup = [JLD2Files] begin
     mktempdir() do dir
         p = joinpath(dir, "bad.jld2")
-        jldsave(p; cfg = (a = 1.0, z = [1.0 + 2.0im]))
-        @test_throws "cannot write cfg.z(1): ComplexF64 has no MATLAB form" tomat(p)
+        jldsave(p; cfg = (a = 1.0, z = [Int128(1)]))
+        @test_throws "cannot write cfg.z(1): Int128 has no MATLAB form" tomat(p)
 
         jldsave(p; n = (a = [1.0, 2.0], b = (nothing,)))
         @test_throws "cannot write n.b{1}: Nothing has no MATLAB form" tomat(p)

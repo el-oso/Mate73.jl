@@ -187,8 +187,8 @@ function mergerecords(ds::Vector, left::Vector{String}, path::String)
     for d in ds, k in recordkeys(d)
         k in shared || pushpath!(left, path, k)
     end
-    out = Dict{String, Any}()
-    for k in shared
+    out = OrderedDict{String, Any}()
+    for k in filter!(in(shared), recordkeys(first(ds)))
         vs = Any[recordget(d, k, Symbol(k)) for d in ds]
         empties = filter(!isdescribed, vs)
         # Keeping an empty one hands the field to `structdef!`, which leaves it out and says

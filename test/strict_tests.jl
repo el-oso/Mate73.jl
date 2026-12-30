@@ -50,20 +50,33 @@ end
     end
 end
 
-@testitem "a chunked dataset with holes is refused" setup = [Strict] begin
+@testitem "chunks never written read as zeros, and only as zeros" setup = [Strict] begin
+    import HDF5
+
     mktempdir() do dir
         # Space is allocated chunk by chunk, and only one chunk is written, so 75 of the 100
-        # elements were never stored. libhdf5 would give its fill value; reading the raw
-        # bytes would give whatever the memory held.
-        path = h5file(dir, "holes.h5") do io
-            d = HDF5.create_dataset(
-                io, "a", HDF5.datatype(Float64), HDF5.dataspace((10, 10));
-                chunk = (5, 5), alloc_time = :incremental,
-            )
-            d[1:5, 1:5] = ones(5, 5)
+        # elements were never stored. MATLAB leaves such chunks in an array grown by `matfile`.
+        function holes(name; opts...)
+            return h5file(dir, name) do io
+                d = HDF5.create_dataset(
+                    io, "a", HDF5.datatype(Float64), HDF5.dataspace((10, 10));
+                    chunk = (5, 5), alloc_time = :incremental, opts...,
+                )
+                d[1:5, 1:5] = ones(5, 5)
+                HDF5.create_dataset(
+                    io, "none", HDF5.datatype(Int32), HDF5.dataspace((10, 10));
+                    chunk = (5, 5), alloc_time = :incremental,
+                )
+            end
         end
-        f = matopen(path)
-        @test_throws "never been written" matread(f, "a", Matrix{Float64})
+        want = zeros(10, 10)
+        want[1:5, 1:5] .= 1
+        f = matopen(holes("holes.h5"))
+        @test matread(f, "a", Matrix{Float64}) == want
+        @test matread(f, "none", Matrix{Int32}) == zeros(Int32, 10, 10)
+
+        f = matopen(holes("filled.h5"; fill_value = 7.0))
+        @test_throws "other than zero" matread(f, "a", Matrix{Float64})
     end
 end
 
@@ -101,7 +114,7 @@ end
     )
     @test_throws "may not hold" push!(MatWriter(), "a/b", 1.0)
     # Int128 has no MATLAB class, so no method takes it.
-    @test_throws MethodError push!(MatWriter(), "a", Int128[1])
+    @test_throws "cannot write a value of type Int128" push!(MatWriter(), "a", Int128[1])
 end
 
 @testitem "libhdf5 opens the empty arrays this package writes" setup = [Strict] begin

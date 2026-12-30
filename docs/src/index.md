@@ -201,6 +201,8 @@ When you give the type, the package does 3 checks against the file:
 - the width in bytes
 - the sign, for whole numbers
 
+An empty array has no numbers to check, so its MATLAB class is compared with the type instead.
+
 If a check fails, the package stops with an error. It does not read the bytes as the wrong
 type. This matters. A check on the width alone can read past the end of a smaller array. You
 then get numbers that look real but are not.
@@ -474,12 +476,9 @@ struct of its properties. [The format](format.md#Writing-back-what-you-read) has
 
 - An empty tuple. A cell of one row needs at least one item, so it stops with an error. An
   empty `Array{Any}` writes an empty cell.
-- Complex numbers, `datetime` and `string`. This package reads all of these. It writes none
-  of them yet.
+- `datetime` and `string`. This package reads both. It writes neither yet.
 - Struct arrays, tables and objects as themselves. They are written in the simpler form above.
 - Sparse arrays as sparse. A sparse array is written as a full one.
-- Compression. Every array is written in one block, so the file is larger than one MATLAB
-  writes.
 
 ## Order of the dimensions
 
@@ -509,7 +508,7 @@ For everything else, MAT.jl is the better tool.
 |---|---|---|
 | MATLAB versions | 4, 5, 6, 7 and 7.3 | 7.3 only |
 | The HDF5 C library | needed | not used |
-| `matread(path)` gives a `Dict` | yes | yes |
+| `matread(path)` gives a dictionary | yes | yes |
 | `datetime`, `string` | full values | full values |
 | `table`, `categorical` | full values | full values |
 | function handles | the stored values | the stored values |

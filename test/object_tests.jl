@@ -69,5 +69,5 @@ end
 
     g = matopen(fixture("old_class.mat"))
     @test matkeys(g, "tc_old") == ["foo"]
-    @test matread(g, "tc_old") isa Dict{String, Any}
+    @test matread(g, "tc_old") isa AbstractDict{String, Any}
 end

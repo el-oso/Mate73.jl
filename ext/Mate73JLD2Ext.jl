@@ -3,7 +3,7 @@
 # becomes a MATLAB struct.
 module Mate73JLD2Ext
 
-using Mate73: Mate73, MatWriter, Writable
+using Mate73: Mate73, MatWriter, OrderedDict, Writable, ordered
 using JLD2: JLDFile, Group
 
 const Text = Union{AbstractString, AbstractChar}
@@ -27,7 +27,7 @@ jldopen(f -> matwrite("out.mat", f), "data.jld2")
 | a range | an array |
 | anything this package writes | the same as [`matwrite`](@ref) |
 
-A value with no MATLAB form, such as `nothing` or a complex number, stops with an error that
+A value with no MATLAB form, such as `nothing` or an `Int128`, stops with an error that
 names where it is, rather than being left out.
 """
 function Mate73.matwrite(path::String, f::Union{JLDFile, Group})
@@ -44,7 +44,7 @@ tomat(a::AbstractArray{<:Union{Writable, Text}}, ::String) = a
 tomat(t::Tuple, at::String) = ntuple(i -> tomat(t[i], at * "{" * string(i) * "}"), length(t))
 tomat(nt::NamedTuple, at::String) =
     NamedTuple{keys(nt)}(map(k -> tomat(nt[k], at * "." * String(k)), keys(nt)))
-# A number with no MATLAB class here, such as a complex number, is not written as its fields.
+# A number with no MATLAB class here, such as an `Int128`, is not written as its fields.
 tomat(x::Number, at::String) = error("cannot write " * at * ": " * string(typeof(x)) * " has no MATLAB form")
 
 function tomat(a::AbstractArray, at::String)
@@ -54,13 +54,15 @@ function tomat(a::AbstractArray, at::String)
     end
     return out
 end
-tomat(g::Group, at::String) = Dict{String, Any}(k => tomat(g[k], at * "." * k) for k in keys(g))
+tomat(g::Group, at::String) = OrderedDict{String, Any}(k => tomat(g[k], at * "." * k) for k in keys(g))
 
 function tomat(d::AbstractDict, at::String)
-    out = Dict{String, Any}()
-    for (k, v) in d
+    out = OrderedDict{String, Any}()
+    for k in keys(d)
         k isa Union{AbstractString, Symbol} ||
             error("cannot write " * at * ": a MATLAB struct needs text keys, not " * string(typeof(k)))
+    end
+    for (k, v) in ordered(d)
         out[String(k)] = tomat(v, at * "." * String(k))
     end
     return out
