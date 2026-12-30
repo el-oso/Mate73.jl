@@ -50,6 +50,8 @@ function writeours()
         "emptycell" => Array{Any}(undef, 0, 0),
         "chars" => ['a' 'b'; 'c' 'd'],
         "manyfields" => NamedTuple(Symbol("f", i) => Float64(i) for i in 1:200),
+        # The names of the fields take more than one block of the file.
+        "manystructs" => Any[(q = Float64(i), p = 1.0) for _ in 1:1, i in 1:3000],
         "zerod" => fill(4.0),
         "vec_" => [1.0, 2.0, 3.0],
         "vec_empty" => Float64[],

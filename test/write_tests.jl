@@ -339,7 +339,33 @@ end
     )
     count(o) = ccall((:H5Aget_num_attrs, HDF5.API.libhdf5), Cint, (Int64,), o.id)
     h5open(path) do h
-        want = ["t" => 2, "b" => 2, "e" => 2, "x" => 1, "s" => 1, "c" => 1, "big" => 2]
+        want = ["t" => 2, "b" => 2, "e" => 2, "x" => 1, "s" => 2, "c" => 1, "big" => 2]
         @test [k => count(h[k]) for (k, _) in want] == want
     end
+end
+
+@testitem "the order of struct fields is written" setup = [Fixtures] begin
+    using Mate73: matwrite, matread
+    using HDF5
+    import MAT
+
+    fields(o) = join.(read(attributes(o)["MATLAB_fields"]))
+    path = joinpath(mktempdir(), "out.mat")
+    names = sort!(["f$(i)_" * "x"^(i % 30) for i in 1:4000])      # several heap collections
+    matwrite(
+        path, "s" => (zeta = 1.0, a = (y = 1.0, x = 2.0), mode = "m"), "many" => Dict(k => 1.0 for k in names),
+        "d" => Dict("c" => 1.0, "a" => 2.0, "b" => 3.0),
+        "c" => Any[(q = 1.0, p = Float64(i)) for i in 1:3000],
+        "toomany" => Dict("v$i" => 1.0 for i in 1:5000),
+    )
+    h5open(path) do h
+        @test fields(h["s"]) == ["zeta", "a", "mode"]
+        @test fields(h["s/a"]) == ["y", "x"]
+        @test fields(h["d"]) == ["a", "b", "c"]
+        @test fields(h["many"]) == names
+        @test all(fields(h[r]) == ["q", "p"] for r in read(h["c"], HDF5.Reference))
+        @test !haskey(attributes(h["toomany"]), "MATLAB_fields")
+    end
+    @test length(MAT.matread(path)["many"]) == 4000
+    @test length(matread(path)["toomany"]) == 5000
 end

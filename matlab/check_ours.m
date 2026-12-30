@@ -41,6 +41,8 @@ e.chars = ['ab'; 'cd'];
 for n = 1:200
     e.manyfields.(sprintf('f%d', n)) = n;
 end
+% The names of the fields take more than one block of the file.
+e.manystructs = arrayfun(@(n) struct('q', n, 'p', 1), 1:3000, 'UniformOutput', false);
 e.zerod = 4;
 e.vec_ = [1; 2; 3];
 e.vec_empty = zeros(0, 1);
@@ -60,8 +62,6 @@ for n = 1:numel(names)
         fprintf('DIFFERS %s: %s %s, not %s %s\n', names{n}, class(got), mat2str(size(got)), class(want), mat2str(size(want)));
     end
 end
-% `isequal` does not look at the order of fields.
-fprintf('fields of cfg, written as gain, mode, on, limits: %s\n', strjoin(fieldnames(d.cfg), ', '));
 fprintf('MATLAB %s reads %d of %d variables as written\n', version, numel(names) - bad, numel(names));
 
 save(fullfile(here, 'theirs.mat'), '-struct', 'e', '-v7.3');
@@ -83,12 +83,14 @@ end
 
 assert(bad == 0, '%d variables differ', bad);
 
-% `isequal` takes 1, true and int32(1) for the same, so the classes are compared all the way down.
+% `isequal` takes 1, true and int32(1) for the same, and does not look at the order of fields, so
+% both are compared all the way down.
 function tf = same(a, b)
 tf = strcmp(class(a), class(b)) && isequal(a, b);
 if tf && iscell(a)
     tf = all(cellfun(@same, a(:), b(:)));
 elseif tf && isstruct(a)
+    tf = isequal(fieldnames(a), fieldnames(b));
     for f = fieldnames(a)'
         tf = tf && all(arrayfun(@(x, y) same(x.(f{1}), y.(f{1})), a(:), b(:)));
     end

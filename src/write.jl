@@ -288,6 +288,103 @@ function link_info_message()
     return v
 end
 
+# ── the order of struct fields ──────────────────────────────────────────────
+
+# The links of a group are found by name, so MATLAB lists the fields of a struct in alphabetical
+# order unless the attribute `MATLAB_fields` gives another. Its elements point at the names,
+# which are kept in "global heap collections": blocks of numbered objects.
+const HEAP_MIN = 4096      # libhdf5 accepts no smaller collection
+const HEAP_MAX = 65536     # a new one is started past this, as libhdf5 does
+
+# A header message holds less than 65536 bytes, and each name takes 16 of them. A struct with
+# more fields than this gets no attribute, so MATLAB lists its fields alphabetically.
+const MAX_ORDERED_FIELDS = 4000
+
+"Is the node at `i` a struct whose field order is written?"
+function hasfieldorder(w::MatWriter, i::Int)
+    n = w.nodes[i]
+    return n.kind == NODE_GROUP && i != ROOT && n.name != REFS &&
+        length(n.children) <= MAX_ORDERED_FIELDS
+end
+
+"""
+The names of the fields of every struct: the bytes of the heap collections, the place of each
+name as the offset of its collection and its number there, and for each node the position of
+its first name in that list. Every struct has its own copy of its names, because libhdf5 frees
+them with the struct.
+"""
+function fieldheap(w::MatWriter)
+    heap = UInt8[]
+    places = Tuple{Int, Int}[]
+    firsts = zeros(Int, length(w.nodes))
+    start = 0
+    index = 0
+    for i in eachindex(w.nodes)
+        hasfieldorder(w, i) || continue
+        firsts[i] = length(places) + 1
+        for c in w.nodes[i].children
+            name = codeunits(w.nodes[c].name)
+            padded = 8 * cld(length(name), 8)
+            if index > 0 && length(heap) - start + 16 + padded > HEAP_MAX
+                closeheap!(heap, start)
+                index = 0
+            end
+            if iszero(index)
+                start = length(heap)
+                append!(heap, codeunits("GCOL"))
+                putuint!(heap, 1, 4)              # version 1, then 3 reserved bytes
+                putuint!(heap, 0, 8)              # the size, set by `closeheap!`
+            end
+            index += 1
+            putuint!(heap, index, 2)
+            putuint!(heap, 0, 6)                  # reference count, unused, then reserved
+            putuint!(heap, length(name), 8)
+            append!(heap, name)
+            append!(heap, zeros(UInt8, padded - length(name)))
+            push!(places, (start, index))
+        end
+    end
+    index > 0 && closeheap!(heap, start)
+    return heap, places, firsts
+end
+
+"End the collection that starts at `start`: record its size, and any space left as object 0."
+function closeheap!(heap::Vector{UInt8}, start::Int)
+    left = HEAP_MIN - (length(heap) - start)
+    if left >= 16
+        putuint!(heap, 0, 8)
+        putuint!(heap, left, 8)
+        left -= 16
+    end
+    append!(heap, zeros(UInt8, max(left, 0)))
+    size = length(heap) - start
+    for b in 0:7
+        heap[start + 8 + b + 1] = unsafe_trunc(UInt8, size >> (8 * b))
+    end
+    return heap
+end
+
+"""
+The attribute that lists the fields of the struct at node `i` in order: one variable-length run
+of 1-byte strings for each. `addr` is where the heap collections start.
+"""
+function matlab_fields_attribute(
+        w::MatWriter, i::Int, places::Vector{Tuple{Int, Int}}, firsts::Vector{Int}, addr::Int,
+    )
+    datatype = UInt8[0x19, 0x00, 0x00, 0x00]  # version 1, class 9; a sequence
+    putuint!(datatype, 16, 4)
+    append!(datatype, string_datatype_message(1))
+    children = w.nodes[i].children
+    data = UInt8[]
+    for k in eachindex(children)
+        start, index = places[firsts[i] + k - 1]
+        putuint!(data, ncodeunits(w.nodes[children[k]].name), 4)
+        putuint!(data, addr + start, 8)
+        putuint!(data, index, 4)
+    end
+    return attribute_message("MATLAB_fields", datatype, dataspace_message([length(children)]), data)
+end
+
 "Attribute info message body: both indexes undefined, so the attributes are in the header."
 attribute_info_message() = link_info_message()
 
@@ -329,7 +426,10 @@ The messages of one node's object header.
 No message's size depends on an address it carries, so calling this with zeros gives the
 header's size before any address is settled.
 """
-function node_messages(w::MatWriter, i::Int, hdrs::Vector{Int}, data_addr::Int, base::Int)
+function node_messages(
+        w::MatWriter, i::Int, hdrs::Vector{Int}, data_addr::Int, base::Int,
+        places::Vector{Tuple{Int, Int}}, firsts::Vector{Int}, heap_addr::Int,
+    )
     n = w.nodes[i]
     messages = Tuple{Int, Vector{UInt8}}[]
     if n.kind == NODE_GROUP
@@ -354,6 +454,9 @@ function node_messages(w::MatWriter, i::Int, hdrs::Vector{Int}, data_addr::Int, 
     isempty(n.attributes) || push!(messages, (21, attribute_info_message()))
     for a in n.attributes
         push!(messages, (12, a))
+    end
+    if firsts[i] > 0
+        push!(messages, (12, matlab_fields_attribute(w, i, places, firsts, heap_addr)))
     end
     return messages
 end
@@ -855,7 +958,10 @@ function addvalue!(w::MatWriter, parent::Int, name::String, d::AbstractDict)
     # MATLAB writes a struct with no fields as an empty array holding its size, 1x1.
     isempty(d) && return addnode!(w, parent, emptynode(name, "struct", [1, 1]))
     i = addnode!(w, parent, groupnode(name, Vector{UInt8}[matlab_class_attribute("struct")]))
-    for (k, v) in d
+    # The order a `Dict` gives its keys in says nothing, and may differ from one Julia version to
+    # the next. Other dictionaries, such as an `OrderedDict`, keep an order of their own.
+    fields = d isa Dict ? sort!(collect(d); by = p -> String(first(p))) : d
+    for (k, v) in fields
         addvalue!(w, i, String(k), v)
     end
     return i
@@ -891,7 +997,7 @@ Add `value` under `name`.
 | a `String` | text |
 | a `NamedTuple` | a struct, one field per name |
 | a `Tuple` | a cell array of one row |
-| an `AbstractDict` | a struct, one field per key |
+| an `AbstractDict` | a struct, one field per key; the fields of a plain `Dict` are sorted by name |
 | any other array, such as `Array{Any}` | a cell array of the same shape |
 
 Each of these may hold any of the others in turn, so structs and cells nest. The last two
@@ -941,7 +1047,8 @@ off, build the file with [`MatWriter`](@ref)`(compress = false)`.
 function matwrite(path::String, w::MatWriter)
     isempty(w.nodes[ROOT].children) && error("nothing to write")
 
-    # Lay the file out: user block, superblock, every object header, then every block of data.
+    # Lay the file out: user block, superblock, every object header, then every block of data, then
+    # the names of struct fields.
     # A message's size never depends on the address it carries, so all the sizes are settled
     # first and the addresses second.
     sb_off = USERBLOCK
@@ -949,7 +1056,10 @@ function matwrite(path::String, w::MatWriter)
 
     nnodes = length(w.nodes)
     zeros_ = zeros(Int, nnodes)
-    header_sizes = Int[object_header_size(node_messages(w, i, zeros_, 0, 0)) for i in 1:nnodes]
+    heap, places, firsts = fieldheap(w)
+    header_sizes = Int[
+        object_header_size(node_messages(w, i, zeros_, 0, 0, places, firsts, 0)) for i in 1:nnodes
+    ]
 
     hdr_offs = Vector{Int}(undef, nnodes)
     data_offs = zeros(Int, nnodes)
@@ -963,7 +1073,8 @@ function matwrite(path::String, w::MatWriter)
         data_offs[i] = off
         off += stored_size(w.nodes[i])
     end
-    eof = off
+    heap_off = off
+    eof = off + length(heap)
 
     # A cell holds the address of each of its items, so its own bytes can only be filled in
     # once every header has a place.
@@ -1002,7 +1113,11 @@ function matwrite(path::String, w::MatWriter)
     append!(out, sb)
 
     for i in 1:nnodes
-        hdr = object_header(node_messages(w, i, hdr_offs, data_offs[i] - sb_off, sb_off))
+        hdr = object_header(
+            node_messages(
+                w, i, hdr_offs, data_offs[i] - sb_off, sb_off, places, firsts, heap_off - sb_off,
+            )
+        )
         length(hdr) == header_sizes[i] || error("an object header size was mispredicted")
         append!(out, hdr)
     end
@@ -1014,6 +1129,7 @@ function matwrite(path::String, w::MatWriter)
         addr = data_offs[i] - sb_off
         append!(out, chunkindex(n.chunks, addr, addr + length(n.data)))
     end
+    append!(out, heap)
     length(out) == eof || error("wrote ", length(out), " bytes, expected ", eof)
 
     isfile(path) || return writebytes(path, out)

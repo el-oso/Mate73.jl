@@ -304,7 +304,7 @@ matwrite("copy.mat", MAT.matread("original.mat"))
 
 | you give | MATLAB sees |
 |---|---|
-| an `AbstractDict` | a struct, one field per key |
+| an `AbstractDict` | a struct, one field per key; the fields of a plain `Dict` are sorted by name |
 | any other array, such as `Array{Any}` | a cell array of the same shape |
 | a `Char` or an `Array{Char}` | text, keeping its shape |
 | a range, a view or a `BitArray` | an array of the matching type |
@@ -349,10 +349,13 @@ such as `nothing` or a complex number, stops with an error that says where it is
 
 Everything else on this page either works or stops with an error. These 2 do neither.
 
-**The order of struct fields.** `matkeys` gives the names in the order the file holds them.
-MATLAB may show them in another order. Every name is right and every value is right. Only the
+**The order of struct fields, when reading.** `matkeys` gives the names in the order the file holds
+them. MATLAB may show them in another order. Every name is right and every value is right. Only the
 order can differ. MATLAB keeps its own order in a note named `MATLAB_fields`, which sits in a
 part of the file this package does not read.
+
+A struct this package writes keeps its order in MATLAB, up to 4000 fields. Past that, MATLAB lists
+them alphabetically.
 
 **Arrays of objects.** One variable can stand for many objects. This package uses the first
 one. `matobjectclass`, `matkeys` and every property path describe that first object, and say
