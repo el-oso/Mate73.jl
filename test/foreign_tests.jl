@@ -170,3 +170,21 @@ end
     @test d["m"] == ['a' 'b'; 'c' 'd']
     @test d["w"] == [2, 3]
 end
+
+@testitem "a value that contains itself is an error" begin
+    using Mate73
+    import HDF5
+
+    path = joinpath(mktempdir(), "loop.h5")
+    HDF5.h5open(path, "w") do h
+        g = HDF5.create_group(h, "s")
+        g["a"] = [1.0]
+        HDF5.API.h5l_create_hard(h, "s", g, "self", HDF5.API.H5P_DEFAULT, HDF5.API.H5P_DEFAULT)
+        h["cell"] = [HDF5.Reference(h, "s/a"), HDF5.Reference(h, "s/a")]
+    end
+    f = matopen(path)
+    @test_throws "contains itself" matread(f, "s")
+    @test matread(f, "s/self/a") == [1.0]
+    # The same value in two places is not a loop.
+    @test matread(f, "cell") == [[1.0], [1.0]]
+end

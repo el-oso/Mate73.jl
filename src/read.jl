@@ -79,6 +79,9 @@ end
     matopen(path) -> MatFile
 
 Open a MATLAB `.mat` file of version 7.3 and read the list of variable names in it.
+
+Only the parts of the file you read are loaded, except on Windows, where the whole file is loaded
+at once. That lets you replace or delete the file while it is open here.
 """
 function matopen(path::String)
     try
@@ -263,7 +266,7 @@ function markat(
     )
     dims = matsize(f.h5, oi)
     lin = linearindex(subs, dims, part, path)
-    checkstored(f, oi, name, sizeof(MatRef))
+    checkstored(f, oi, name, storedsize(MatRef))
     marks = Vector{MatRef}(undef, prod(dims))
     readvalues!(marks, f, oi, name)
     return marks[lin].addr
@@ -583,6 +586,10 @@ end
 @inline half(::Type{T}) where {T} = T
 @inline half(::Type{Complex{T}}) where {T} = T
 
+"The bytes an element takes in the file. A mark is an address of 8 bytes there, and an `Int` here."
+@inline storedsize(::Type{T}) where {T} = sizeof(T)
+@inline storedsize(::Type{MatRef}) = 8
+
 "What an HDF5 datatype class is called, so an error names it rather than numbering it."
 function classname(c::Int)
     c == DT_FIXED && return "whole numbers"
@@ -598,8 +605,8 @@ function checkdatatype(oi::ObjInfo, ::Type{T}, name::String) where {T}
     oi.dt_class == want || error(
         "variable \"", name, "\" holds ", classname(oi.dt_class), ", not ", classname(want),
     )
-    oi.dt_size == sizeof(T) ||
-        error("variable \"", name, "\" stores ", oi.dt_size, "-byte elements, not ", sizeof(T))
+    oi.dt_size == storedsize(T) ||
+        error("variable \"", name, "\" stores ", oi.dt_size, "-byte elements, not ", storedsize(T))
     # Every number this package reads is stored least significant byte first. Reading the
     # other order as this one gives numbers that look real and are not.
     oi.dt_bigendian &&
@@ -772,7 +779,7 @@ class stored as one type and returned as another — `char`, held as code units 
 layout handling without going through the datatype checks a second time.
 """
 function readvalues(f::MatFile, oi::ObjInfo, name::String, ::Type{Array{T, N}}) where {T, N}
-    checkstored(f, oi, name, sizeof(T))
+    checkstored(f, oi, name, storedsize(T))
     out = Array{T, N}(undef, ntuple(k -> matdim(oi.dims, k, oi.nd), Val(N)))
     return readvalues!(out, f, oi, name)
 end
@@ -796,7 +803,7 @@ function checkstored(f::MatFile, oi::ObjInfo, name::String, sz::Int)
         oi.data_off >= 0 || error("variable \"", name, "\" has no allocated storage")
     end
     # Chunks that were never written take no space, so only memory limits a chunked dataset.
-    room = oi.layout == LAYOUT_CHUNKED ? Int(min(Sys.total_memory(), typemax(Int))) : oi.data_size
+    room = oi.layout == LAYOUT_CHUNKED ? Int(min(Sys.total_memory(), UInt64(typemax(Int)))) : oi.data_size
     n = sz
     for k in 1:oi.nd
         n <= room ÷ oi.dims[k] || error(
@@ -831,7 +838,7 @@ function readvalues!(out::Array{T}, f::MatFile, oi::ObjInfo, name::String) where
             damaged(e)
         end
     end
-    sz = sizeof(T)
+    sz = storedsize(T)
     b = f.h5.buf
     off = oi.data_off
     for i in eachindex(out)

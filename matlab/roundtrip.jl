@@ -110,6 +110,12 @@ function compare()
     occursin("<missing>", message) || error("a missing string gives: ", message)
     matread(joinpath(@__DIR__, "tagged.mat"))["tagged"] == UInt32[0xdd000000 2 1 1 1 1] ||
         error("numbers that start like an object read wrong")
+    message = try
+        string("the value ", typeof(matread(joinpath(@__DIR__, "linked.mat"))))
+    catch e
+        sprint(showerror, e)
+    end
+    occursin("contains itself", message) || error("objects that hold each other give: ", message)
     println("file sizes: Mate73 ", filesize(OURS), ", MATLAB ", filesize(THEIRS))
     return nothing
 end

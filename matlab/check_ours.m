@@ -113,6 +113,11 @@ fprintf('MATLAB reads a number list that looks like an object as a %s %s\n', cla
 u.tagged = tagged;
 save(fullfile(here, 'tagged.mat'), '-struct', 'u', '-v7.3');
 
+% Two objects that hold each other.
+one = Linked; two = Linked;
+one.other = two; two.other = one;
+save(fullfile(here, 'linked.mat'), 'one', '-v7.3');
+
 % Whether an array can grow in place, which depends on how it was stored.
 for f = {'theirs.mat', 'ours.mat'}
     grown = fullfile(here, 'grown.mat');

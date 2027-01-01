@@ -122,7 +122,7 @@ order the contiguous path uses, so the MATLAB array comes out without a transpos
 """
 function readchunked!(out::Array{T, N}, f::H5File, oi::ObjInfo) where {T, N}
     nd = oi.nd
-    sz = sizeof(T)
+    sz = storedsize(T)
     # HDF5 stores one chunk dimension per dataspace dimension plus a trailing element size.
     oi.chunk_ndl == nd + 1 || error("chunk dimensionality does not match the dataspace rank")
 
@@ -133,8 +133,8 @@ function readchunked!(out::Array{T, N}, f::H5File, oi::ObjInfo) where {T, N}
     for k in nd:-1:1
         dstride[k] = a
         a *= oi.dims[k]
-        # HDF5 keeps a chunk below 4 GiB.
-        0 < oi.chunk_dims[k] <= typemax(UInt32) ÷ b || error("this file is damaged: the shape of a chunk is impossible")
+        # HDF5 keeps a chunk below 4 GiB, and an `Int` may hold less.
+        0 < oi.chunk_dims[k] <= min(Int64(typemax(UInt32)), typemax(Int) ÷ sz) ÷ b || error("this file is damaged: the shape of a chunk is impossible")
         cstride[k] = b
         b *= oi.chunk_dims[k]
     end

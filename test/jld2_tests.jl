@@ -77,6 +77,6 @@ end
         @test_throws "cannot write n.b{1}: Nothing has no MATLAB form" tomat(p)
 
         jldsave(p; d = Dict(1 => 2.0))
-        @test_throws "needs text keys, not Int64" tomat(p)
+        @test_throws "needs text keys, not $Int" tomat(p)
     end
 end

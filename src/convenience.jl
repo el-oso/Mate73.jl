@@ -66,13 +66,13 @@ The type of the result is therefore not fixed, which is why this sits beside the
 reads. A named tuple of vectors is a column table, so anything that reads the Tables.jl
 interface takes it as it is.
 """
-function readtable(f::MatFile, oi::ObjInfo)
+function readtable(f::MatFile, oi::ObjInfo, above::Vector{Int})
     varnames = vec(matread(f, MatRef(objectproperty(f, oi, "varnames")), Matrix{MatRef}))
     data = vec(matread(f, MatRef(objectproperty(f, oi, "data")), Matrix{MatRef}))
     length(varnames) == length(data) ||
         error("this MATLAB table has ", length(varnames), " column names for ", length(data), " columns")
     names = ntuple(i -> Symbol(matread(f, varnames[i], String)), length(varnames))
-    columns = ntuple(i -> tablecolumn(matread(f, data[i])), length(data))
+    columns = ntuple(i -> tablecolumn(readany(f, data[i], above)), length(data))
     return NamedTuple{names}(columns)
 end
 
@@ -125,10 +125,26 @@ What you get:
 | `datetime` | an `Array{DateTime}` |
 | `string`, `categorical` | an `Array{String}` |
 | `table` | a `NamedTuple` of columns |
+
+A value that contains itself, as two objects that hold each other do, stops with an error. Read
+its parts by path instead.
 """
-function matread(f::MatFile, key)
-    oi = objinfo(f.h5, address(f, key))
+matread(f::MatFile, key) = readany(f, key, Int[])
+
+"Read a value whose place is inside the values at the addresses `above`."
+function readany(f::MatFile, key, above::Vector{Int})
+    addr = address(f, key)
     name = keyname(key)
+    addr in above && error("\"", name, "\" contains itself, so it cannot be read whole")
+    push!(above, addr)
+    try
+        return readany(f, key, objinfo(f.h5, addr), name, above)
+    finally
+        pop!(above)
+    end
+end
+
+function readany(f::MatFile, key, oi::ObjInfo, name::String, above::Vector{Int})
 
     # An object and a struct both read as a set of named values, except for the MATLAB types
     # this package knows a rule for.
@@ -145,11 +161,11 @@ function matread(f::MatFile, key)
             codes = objinfo(f.h5, objectproperty(f, oi, "codes"))
             return readrank(f, key, String, codes.nd)
         elseif class == TABLE_CLASS
-            return readtable(f, oi)
+            return readtable(f, oi, above)
         end
         out = OrderedDict{String, Any}()
         for prop in objectkeys(f, oi)
-            out[prop] = matread(f, MatRef(objectproperty(f, oi, prop)))
+            out[prop] = readany(f, MatRef(objectproperty(f, oi, prop)), above)
         end
         return out
     end
@@ -158,7 +174,7 @@ function matread(f::MatFile, key)
         out = OrderedDict{String, Any}()
         names, addrs = orderedentries(f.h5, oi)
         for i in eachindex(names)
-            out[names[i]] = matread(f, MatRef(addrs[i]))
+            out[names[i]] = readany(f, MatRef(addrs[i]), above)
         end
         return out
     end
@@ -194,7 +210,7 @@ function matread(f::MatFile, key)
     # A cell array holds marks; follow each one so the caller sees the values.
     eltype(values) === MatRef || return values
     out = Array{Any}(undef, size(values))
-    return map!(r -> matread(f, r), out, values)
+    return map!(r -> readany(f, r, above), out, values)
 end
 
 """

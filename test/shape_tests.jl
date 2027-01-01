@@ -91,7 +91,7 @@ end
 
     # An array marked empty whose dimensions are not: `zeros(0, 1)` made to say 3x1.
     bytes = read(path)
-    at = first(findfirst(reinterpret(UInt8, [0, 1]), bytes))
+    at = first(findfirst(reinterpret(UInt8, Int64[0, 1]), bytes))
     bytes[at] = 0x03
     write(path, bytes)
     @test_throws "marked empty" matread(matopen(path), "c", Matrix{Float64})
@@ -112,7 +112,7 @@ end
     # An inner index node whose child is itself.
     index = chunkindex(Chunks([65 * 8, 8], [8, 8], fill(10, 65), zeros(Int, 65)), 0, 0)
     root = 2 * (length(index) ÷ 3)
-    index[(root + 24 + 24 + 1):(root + 24 + 24 + 8)] = reinterpret(UInt8, [root])
+    index[(root + 24 + 24 + 1):(root + 24 + 24 + 8)] = reinterpret(UInt8, [Int64(root)])
     @test_throws "leads back to itself" chunkrefs(H5File(index, 0, 8, 8, 0, 0), root, 2)
 
     @test_throws "NaT" millisecondsdate(NaN)
@@ -182,7 +182,7 @@ end
     bytes = read(path)
     h = first(findfirst(codeunits("FRHP"), bytes)) - 1
     p = h + 14 + 12 * 8                        # the width, then the two block sizes
-    bytes[(p + 3):(p + 18)] = reinterpret(UInt8, [2^62, 2^62])
+    bytes[(p + 3):(p + 18)] = reinterpret(UInt8, [Int64(2)^62, Int64(2)^62])
     stop = p + 2 + 16 + 4 + 8 + 2
     bytes[(stop + 1):(stop + 4)] = reinterpret(UInt8, [UInt32(checksum(bytes, h, stop - h))])
     write(path, bytes)

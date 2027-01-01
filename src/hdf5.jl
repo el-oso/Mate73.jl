@@ -226,10 +226,22 @@ end
     return true
 end
 
-function open_h5(path::String)
+"""
+The bytes of a file. They are mapped, so only the parts a read needs are loaded. Windows lets no one
+replace or delete a file while it is mapped, and a mapping lasts until garbage collection, so there
+the whole file is loaded instead.
+"""
+function filebytes(path::String)
     io = open(path, "r")
-    buf = Mmap.mmap(io, Vector{UInt8})
-    close(io)
+    try
+        return Sys.iswindows() ? read(io) : Mmap.mmap(io, Vector{UInt8})
+    finally
+        close(io)
+    end
+end
+
+function open_h5(path::String)
+    buf = filebytes(path)
     # The signature sits at a power-of-two multiple of 512. MATLAB uses 512: a user block
     # holding the "MATLAB 7.3 MAT-file" banner precedes the superblock.
     sb = -1
