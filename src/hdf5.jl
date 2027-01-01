@@ -248,7 +248,15 @@ function open_h5(path::String)
         end
         probe = iszero(probe) ? 512 : probe * 2
     end
-    sb < 0 && error("no HDF5 superblock signature found")
+    if sb < 0
+        isempty(buf) && error("this file is empty")
+        # "MATL", the start of the banner. A file of version 7.3 has it too, and then HDF5.
+        sigat(buf, 0, (0x4d, 0x41, 0x54, 0x4c)) && error(
+            "this is a MAT file of a version before 7.3, or a damaged one; ",
+            "in MATLAB, save it again with the option -v7.3",
+        )
+        error("no HDF5 superblock signature found")
+    end
 
     version = Int(buf[sb + 9])
     if iszero(version)
@@ -351,7 +359,8 @@ end
 
 """
 Read one link message, which is how a compact group names its members. Only hard links are
-followed; a soft or external link points outside this file's object headers.
+followed; a soft or external link holds a path instead of an address, and gets address -1, as it
+has in an old-style group.
 """
 function readlink(f::H5File, d::Int)
     buf = f.buf
@@ -370,7 +379,7 @@ function readlink(f::H5File, d::Int)
     p += lensize
     name = String(buf[(p + 1):(p + namelen)])
     p += namelen
-    iszero(linktype) || return ("", -1)           # soft and external links are skipped
+    iszero(linktype) || return (name, -1)
     return (name, readaddr(buf, p, f.osize))
 end
 
@@ -380,6 +389,75 @@ function anynonzero(buf::Vector{UInt8}, off::Int, n::Int)
         iszero(buf[off + i]) || return true
     end
     return false
+end
+
+"""
+Read what the halves of a complex number are from the compound datatype at `d`. A complex number
+is 2 numbers of one type, the real one first, whose names start with "r" and "i": MATLAB writes
+`real` and `imag`, and HDF5.jl `r` and `i`. Any other compound is a record of values that mean
+something else, and leaves the member class unset.
+"""
+function readhalves!(a::ObjAcc, buf::Vector{UInt8}, d::Int)
+    a.dt_bigendian = false
+    readint(buf, d + 1, 2) == 2 || return nothing
+    cv = Int(buf[d + 1] >> 4)
+    # A member is a name, its place in the compound, then its own datatype message. Versions 1
+    # and 2 pad the name to 8 bytes and store the place in 4; version 1, which MATLAB writes, has
+    # 28 bytes of shape after it. Versions from 3 on pad nothing, and store the place in as few
+    # bytes as the size of the compound needs.
+    width = cv < 3 ? 4 : countwidth(a.dt_size)
+    p = d + 8
+    first = -1
+    for (k, initial) in ((0, 0x72), (1, 0x69))
+        buf[p + 1] == initial || return nothing
+        n = 1
+        while !iszero(buf[p + n + 1])
+            n += 1
+        end
+        p += cv < 3 ? 8 * div(n + 8, 8) : n + 1
+        place = readint(buf, p, width)
+        m = p + width + (cv == 1 ? 28 : 0)
+        class = Int(buf[m + 1] & 0x0f)
+        size = readint(buf, m + 4, 4)
+        (a.dt_size == 2 * size && place == k * size) || return nothing
+        # The message of a whole number takes 12 bytes, that of a decimal one 20.
+        len = class == DT_FIXED ? 12 : class == DT_FLOAT ? 20 : return nothing
+        if iszero(k)
+            first = m
+        else
+            for i in 1:len
+                buf[first + i] == buf[m + i] || return nothing
+            end
+            a.dt_member_class = class
+            a.dt_member_size = size
+            a.dt_bigendian = !iszero(buf[m + 2] & 0x01)
+            a.dt_signed = !iszero((buf[m + 2] >> 3) & 0x01)
+        end
+        p = m + len
+    end
+    return nothing
+end
+
+"Decode one attribute message. Only the notes MATLAB writes mean anything here."
+function handle_attribute!(a::ObjAcc, f::H5File, d::Int)
+    buf = f.buf
+    aname, asize, adata, aspace = attrinfo(buf, d)
+    if aname == "MATLAB_class"
+        a.mclass = cstring(buf, adata, asize)
+    elseif aname == "MATLAB_int_decode"
+        a.int_decode = readint(buf, adata, asize)
+    elseif aname == "MATLAB_empty"
+        a.mempty = !iszero(readuint(buf, adata, asize))
+    elseif aname == "MATLAB_sparse"
+        a.msparse = readint(buf, adata, asize)
+    elseif aname == "MATLAB_object_decode"
+        a.mobject = readint(buf, adata, asize)
+    elseif aname == "MATLAB_fields"
+        # A list, so its dataspace has one dimension, after 8 bytes or, in version 2, 4.
+        a.fields_off = adata
+        a.nfields = readint(buf, aspace + (isone(buf[aspace + 1]) ? 8 : 4), f.lsize)
+    end
+    return nothing
 end
 
 "Decode one object-header message into `a`. Shared by both object header versions."
@@ -401,26 +479,7 @@ function handle_message!(a::ObjAcc, f::H5File, mtype::Int, d::Int)
         a.dt_size = readint(buf, d + 4, 4)
         # Bit 0 of the class bit field is the byte order of a number.
         a.dt_bigendian = !iszero(buf[d + 2] & 0x01)
-        cv = Int(buf[d + 1] >> 4)
-        if a.dt_class == DT_COMPOUND && (cv == 1 || cv >= 3)
-            # A complex number is a compound of 2 members. The first one says what the halves
-            # are, which is the only thing that separates a complex double from a pair of
-            # 8-byte integers. A member is a name, its place in the compound, then its own
-            # datatype message. Version 1, which MATLAB writes, pads the name to 8 bytes and
-            # has 32 bytes of place and shape. Versions from 3 on pad nothing, and store the place in
-            # as few bytes as the size of the compound needs.
-            n = 0
-            while d + 9 + n <= length(buf) && !iszero(buf[d + 9 + n])
-                n += 1
-            end
-            m = d + 8 + (cv == 1 ? 8 * div(n + 8, 8) + 32 : n + 1 + countwidth(a.dt_size))
-            if m + 8 <= length(buf)
-                a.dt_member_class = Int(buf[m + 1] & 0x0f)
-                a.dt_member_size = readint(buf, m + 4, 4)
-                a.dt_bigendian = !iszero(buf[m + 2] & 0x01)
-                a.dt_signed = !iszero((buf[m + 2] >> 3) & 0x01)
-            end
-        end
+        a.dt_class == DT_COMPOUND && readhalves!(a, buf, d)
     elseif mtype == 2                    # link info
         a.linkinfo = true
         p = d + 2 + (iszero(buf[d + 2] & 0x01) ? 0 : 8)   # past the highest creation index
@@ -435,8 +494,7 @@ function handle_message!(a::ObjAcc, f::H5File, mtype::Int, d::Int)
         q = d + (v3 ? 2 : 4)
         a.fill_nonzero = defined && anynonzero(buf, q + 4, readint(buf, q, 4))
     elseif mtype == 6                    # link
-        name, addr = readlink(f, d)
-        addr >= 0 && push!(a.links, (name, addr))
+        push!(a.links, readlink(f, d))
     elseif mtype == 8                    # data layout
         v = Int(buf[d + 1])
         if v == 3 || v == 4
@@ -503,22 +561,7 @@ function handle_message!(a::ObjAcc, f::H5File, mtype::Int, d::Int)
         a.filter_ids = ids
         a.filter_cd1 = cd1
     elseif mtype == 12                   # attribute
-        aname, asize, adata, aspace = attrinfo(buf, d)
-        if aname == "MATLAB_class"
-            a.mclass = cstring(buf, adata, asize)
-        elseif aname == "MATLAB_int_decode"
-            a.int_decode = readint(buf, adata, asize)
-        elseif aname == "MATLAB_empty"
-            a.mempty = !iszero(readuint(buf, adata, asize))
-        elseif aname == "MATLAB_sparse"
-            a.msparse = readint(buf, adata, asize)
-        elseif aname == "MATLAB_object_decode"
-            a.mobject = readint(buf, adata, asize)
-        elseif aname == "MATLAB_fields"
-            # A list, so its dataspace has one dimension, after 8 bytes or, in version 2, 4.
-            a.fields_off = adata
-            a.nfields = readint(buf, aspace + (isone(buf[aspace + 1]) ? 8 : 4), f.lsize)
-        end
+        handle_attribute!(a, f, d)
     elseif mtype == 16                   # object header continuation
         addr = readaddr(buf, d, f.osize)
         len = readint(buf, d + f.osize, f.lsize)
@@ -529,6 +572,10 @@ function handle_message!(a::ObjAcc, f::H5File, mtype::Int, d::Int)
     elseif mtype == 17                   # symbol table
         a.stab_btree = readaddr(buf, d, f.osize)
         a.stab_heap = readaddr(buf, d + f.osize, f.osize)
+    elseif mtype == 21                   # attribute info: past 8, they are kept outside
+        p = d + 2 + (iszero(buf[d + 2] & 0x01) ? 0 : 2)   # past the highest creation index
+        heap = readaddr(buf, p, f.osize)
+        heap >= 0 && denseattributes!(a, f, heap, readaddr(buf, p + f.osize, f.osize))
     end
     return nothing
 end
@@ -626,6 +673,7 @@ end
 
 "Read the object header at `addr`."
 function objinfo(f::H5File, addr::Int)
+    addr >= 0 || error("this is a link to a path rather than a value, and such links are not followed")
     try
         return scanheader(f, addr)
     catch e

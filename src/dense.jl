@@ -1,8 +1,8 @@
-# Groups with many members, as libhdf5 writes them.
+# Groups with many members and variables with many attributes, as libhdf5 writes them.
 #
-# Past 8 members libhdf5 moves the link messages of a group out of its header into a fractal
-# heap, and lists them in a version-2 B-tree ordered by a hash of the name. MATLAB itself does
-# not write these, but HDF5.jl and MAT.jl do.
+# Past 8 of either, libhdf5 moves the link or attribute messages out of the object header into a
+# fractal heap, and lists them in a version-2 B-tree ordered by a hash of the name. MATLAB itself
+# does not write these, but HDF5.jl and MAT.jl do.
 
 "Bytes needed to store a count up to `n`."
 countwidth(n::Int) = (8 * sizeof(n) - leading_zeros(n) - 1) ÷ 8 + 1
@@ -24,6 +24,7 @@ struct FractalHeap
     width::Int
     first::Int
     maxdirect::Int     # a larger block is an indirect one, itself cut into rows
+    huge::Int          # B-tree of the objects too large for a block, or -1
     root::Int
     rootrows::Int      # 0 when the root is a direct block
     checksummed::Bool  # whether direct blocks carry a checksum; indirect ones always do
@@ -37,7 +38,7 @@ function FractalHeap(f::H5File, addr::Int)
     # Signature to the largest managed object: 14 bytes; then 12 lengths and addresses.
     p = h + 14 + 10 * f.lsize + 2 * f.osize
     stop = p + 2 + 2 * f.lsize + 2 + 2 + f.osize + 2
-    iszero(readuint(buf, h + 7, 2)) || error("this file compresses the names of a group, which is not read")
+    iszero(readuint(buf, h + 7, 2)) || error("this file compresses a list of names, which is not read")
     checkblock(buf, h, stop, "a fractal heap")
     maxobject = readint(buf, h + 10, 4)
     width = readint(buf, p, 2)
@@ -45,11 +46,11 @@ function FractalHeap(f::H5File, addr::Int)
     maxdirect = readint(buf, p + 2 + f.lsize, f.lsize)
     bits = readint(buf, p + 2 + 2 * f.lsize, 2)
     q = p + 2 + 2 * f.lsize + 4
-    (ispow2(width) && ispow2(first) && ispow2(maxdirect) && first <= maxdirect <= 2^32) ||
+    (ispow2(width) && ispow2(first) && ispow2(maxdirect) && first <= maxdirect && trailing_zeros(maxdirect) <= 32) ||
         error("a fractal heap has blocks of an impossible size")
     return FractalHeap(
         cld(bits, 8), min(cld(trailing_zeros(maxdirect), 8), countwidth(maxobject)), width, first,
-        maxdirect, readaddr(buf, q, f.osize), readint(buf, q + f.osize, 2),
+        maxdirect, readaddr(buf, h + 14 + f.lsize, f.osize), readaddr(buf, q, f.osize), readint(buf, q + f.osize, 2),
         !iszero(buf[h + 10] & 0x02), Set{Int}(),
     )
 end
@@ -101,7 +102,7 @@ function heapoffset(f::H5File, h::FractalHeap, off::Int, len::Int)
             # Rows 0 and 1 hold blocks of the same size.
             row > 1 && (size *= 2)
             rowbytes = h.width * size
-            row < rows || error("a group's names point outside its heap")
+            row < rows || error("a list of names points outside its heap")
         end
         col, off = divrem(off, size)
         block = readaddr(buf, b + head + (row * h.width + col) * f.osize, f.osize)
@@ -109,19 +110,33 @@ function heapoffset(f::H5File, h::FractalHeap, off::Int, len::Int)
         # The rows of a block double in size, so its own size says how many it has.
         rows = trailing_zeros(size) - trailing_zeros(h.width * h.first) + 1
     end
-    return error("a group's names point outside its heap")
+    return error("a list of names points outside its heap")
 end
 
-"The link message a heap ID at `p` names."
-function heaplink(f::H5File, h::FractalHeap, p::Int)
+"File offset of the message that the heap ID of `idlen` bytes at `p` names."
+function heapobject(f::H5File, h::FractalHeap, p::Int, idlen::Int)
     buf = f.buf
-    # Bits 4 and 5 are 0 for an object in the heap's blocks; others are stored elsewhere.
-    iszero(buf[p + 1] & 0x30) || error("a name in this file is too long to read")
+    # Bits 4 and 5 say where the object is: 0 in the heap's blocks, 1 by itself in the file.
+    kind = (buf[p + 1] >> 4) & 0x03
+    kind <= 1 || error("this file stores a name in a way that is not read")
+    if isone(kind)
+        h.huge >= 0 || error("a heap lists its large objects in no index")
+        id = readuint(buf, p + 1, min(idlen - 1, 8))
+        # A record is the address of the object, its length, then its number.
+        for r in treerecords(f, h.huge, 1)
+            readuint(buf, r + f.osize + f.lsize, f.lsize) == id || continue
+            at = foff(f, readaddr(buf, r, f.osize))
+            (at >= 0 && readint(buf, r + f.osize, f.lsize) <= length(buf) - at) ||
+                error("a large object of a heap runs past the end of the file")
+            return at
+        end
+        error("a large object of a heap is missing from its index")
+    end
     off = readint(buf, p + 1, h.offwidth)
     len = readint(buf, p + 1 + h.offwidth, h.lenwidth)
     at = heapoffset(f, h, off, len)
-    at + len <= length(buf) || error("a group's names run past the end of the file")
-    return readlink(f, at)
+    at + len <= length(buf) || error("a list of names runs past the end of the file")
+    return at
 end
 
 """
@@ -131,12 +146,40 @@ given in the order of their names, as MATLAB's own groups are.
 """
 function denselinks!(names::Vector{String}, addrs::Vector{Int}, f::H5File, heap::Int, btree::Int)
     btree >= 0 || error("a group lists its names in no index")
-    buf = f.buf
     h = FractalHeap(f, heap)
+    found = Tuple{String, Int}[]
+    for r in treerecords(f, btree, 5)
+        # A record is a hash of the name, then the heap ID of the link.
+        push!(found, readlink(f, heapobject(f, h, r + 4, 7)))
+    end
+    sort!(found; by = first)
+    for (name, target) in found
+        push!(names, name)
+        push!(addrs, target)
+    end
+    return nothing
+end
+
+"Decode the attributes in the heap at `heap`, listed by the version-2 B-tree at `btree`."
+function denseattributes!(a::ObjAcc, f::H5File, heap::Int, btree::Int)
+    btree >= 0 || error("a variable lists its attributes in no index")
+    h = FractalHeap(f, heap)
+    for r in treerecords(f, btree, 8)
+        # A record is the heap ID of the attribute, its flags, its place in order, then a hash.
+        iszero(f.buf[r + 9] & 0x02) ||
+            error("this file shares an object header message, which is not read")
+        handle_attribute!(a, f, heapobject(f, h, r, 8))
+    end
+    return nothing
+end
+
+"The file offset of every record of the version-2 B-tree at `btree`, which must be of type `type`."
+function treerecords(f::H5File, btree::Int, type::Int)
+    buf = f.buf
     t = foff(f, btree)
     checksig(buf, t, (0x42, 0x54, 0x48, 0x44), "a B-tree")                # "BTHD"
     checkblock(buf, t, t + 16 + f.osize + 2 + f.lsize, "a B-tree")
-    buf[t + 6] == 0x05 || error("expected a tree of group names")
+    buf[t + 6] == type || error("expected a B-tree of type ", type, ", not ", Int(buf[t + 6]))
     nodesize = readint(buf, t + 6, 4)
     recsize = readint(buf, t + 10, 2)
     depth = readint(buf, t + 12, 2)
@@ -156,8 +199,7 @@ function denselinks!(names::Vector{String}, addrs::Vector{Int}, f::H5File, heap:
         totalsize[level + 1] = countwidth(below)
     end
 
-    found = Tuple{String, Int}[]
-    records = 0
+    found = Int[]
     visits = 0
     # (address, record count, level); a leaf is level 0.
     todo = Tuple{Int, Int, Int}[]
@@ -176,12 +218,9 @@ function denselinks!(names::Vector{String}, addrs::Vector{Int}, f::H5File, heap:
         ptr = iszero(level) ? 0 : f.osize + countsize + totalsize[level]
         kids = iszero(level) ? 0 : n + 1
         checkblock(buf, node, node + 6 + n * recsize + kids * ptr, "a B-tree node")
-        records += n
-        records <= total || error("a B-tree holds more names than it says")
+        length(found) + n <= total || error("a B-tree holds more records than it says")
         for i in 0:(n - 1)
-            # A record is a hash of the name, then the heap ID of the link.
-            name, target = heaplink(f, h, node + 6 + i * recsize + 4)
-            target >= 0 && push!(found, (name, target))
+            push!(found, node + 6 + i * recsize)
         end
         for i in 0:(kids - 1)
             p = node + 6 + n * recsize + i * ptr
@@ -190,11 +229,7 @@ function denselinks!(names::Vector{String}, addrs::Vector{Int}, f::H5File, heap:
             push!(todo, (child, readint(buf, p + f.osize, countsize), level - 1))
         end
     end
-    records == total || error("a B-tree holds ", records, " names, not the ", total, " it says")
-    sort!(found; by = first)
-    for (name, target) in found
-        push!(names, name)
-        push!(addrs, target)
-    end
-    return nothing
+    length(found) == total ||
+        error("a B-tree holds ", length(found), " records, not the ", total, " it says")
+    return found
 end

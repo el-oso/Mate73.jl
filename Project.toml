@@ -1,9 +1,10 @@
 name = "Mate73"
 uuid = "ac3d6271-672e-4686-b0e2-ced9bd5a6803"
-version = "0.2.2"
+version = "0.2.3"
 authors = ["el-oso <15278831+el-oso@users.noreply.github.com>"]
 
 [deps]
+ChunkCodecCore = "0b6fb165-00bc-4d37-ab8b-79f91016dbe1"
 ChunkCodecLibZlib = "4c0bbee4-addc-4d73-81a0-b6caacae83c8"
 Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
 Mmap = "a63ad114-7e13-5084-954f-fe012c677804"
@@ -18,6 +19,7 @@ Mate73JLD2Ext = "JLD2"
 Mate73MATExt = "MAT"
 
 [compat]
+ChunkCodecCore = "1"
 ChunkCodecLibZlib = "1.1"
 Dates = "1"
 JLD2 = "0.6"

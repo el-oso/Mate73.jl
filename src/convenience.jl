@@ -186,7 +186,7 @@ function matread(f::MatFile, key)
     # Text of one row is a string; any other shape is an array of characters.
     if oi.int_decode == 2
         dims = matsize(f.h5, oi)
-        (length(dims) >= 2 && dims[1] == 1) && return matread(f, key, String)
+        isonerow(dims) && return matread(f, key, String)
         return readrank(f, key, Char, oi.nd)
     end
 

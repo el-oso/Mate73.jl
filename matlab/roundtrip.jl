@@ -31,6 +31,13 @@ function writeours()
         "text" => "hello wörld",
         "empty" => zeros(0, 3),
         "emptytext" => "",
+        "emptyflags" => Matrix{Bool}(undef, 0, 2),
+        "emptyint" => Matrix{Int16}(undef, 3, 0),
+        "emptysingle" => Matrix{Float32}(undef, 0, 1),
+        "emptycomplex" => Matrix{ComplexF64}(undef, 0, 3),
+        "emptynd" => Array{Float64}(undef, 2, 0, 4),
+        "charsnd" => reshape(collect("abcdef"), 1, 3, 2),
+        "emoji" => "a😀b",
         "cfg" => (gain = 2.5, mode = "fast", on = true, limits = (lo = 1.0, hi = 10.0)),
         "runs" => ([1.0 2.0], "second", (name = "third", ok = true)),
         # Large enough to be compressed. `deep` has more chunks than one index node holds.
@@ -92,6 +99,17 @@ function compare()
     isempty(bad) || error("these read wrong after MATLAB edited the file: ", bad)
     size(edited["added"]) == (40, 40) || error("the variable MATLAB added is not there")
     println("and so do they after MATLAB edits the file")
+    # Values only MATLAB writes.
+    f = matopen(joinpath(@__DIR__, "special.mat"))
+    matread(f, "present") == ["a" "b"] || error("a string array reads wrong")
+    message = try
+        string("the value ", matread(f, "missingtext"))
+    catch e
+        sprint(showerror, e)
+    end
+    occursin("<missing>", message) || error("a missing string gives: ", message)
+    matread(joinpath(@__DIR__, "tagged.mat"))["tagged"] == UInt32[0xdd000000 2 1 1 1 1] ||
+        error("numbers that start like an object read wrong")
     println("file sizes: Mate73 ", filesize(OURS), ", MATLAB ", filesize(THEIRS))
     return nothing
 end

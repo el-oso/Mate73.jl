@@ -191,14 +191,15 @@ end
 
 "The subsystem, parsed on first use."
 function mcos(f)
-    if isempty(f.mcos)
-        try
-            push!(f.mcos, readmcos(f))
-        catch e
-            damaged(e)
-        end
+    lock(f.lock)
+    try
+        isempty(f.mcos) && push!(f.mcos, readmcos(f))
+        return f.mcos[1]
+    catch e
+        damaged(e)
+    finally
+        unlock(f.lock)
     end
-    return f.mcos[1]
 end
 
 # Ids in the blob count from zero and the tables reserve their first entry as a placeholder,

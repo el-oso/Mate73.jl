@@ -2,8 +2,6 @@ name: CI
 
 on:
   push:
-    branches: [master]
-    tags: ['*']
   pull_request:
 
 concurrency:
@@ -12,18 +10,25 @@ concurrency:
 
 jobs:
   test:
-    name: Julia ${{ matrix.version }}
-    runs-on: ubuntu-latest
+    name: Julia ${{ matrix.version }}${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.version == 'nightly' }}
     strategy:
       fail-fast: false
       matrix:
-        version: ['1.12', 'nightly']
+        os: [ubuntu-latest]
+        arch: [x64]
+        name: ['']
+        version: ['1.12', '1', 'nightly']
+        include:
+          - {os: windows-latest, arch: x64, version: '1', name: ' on Windows'}
+          - {os: ubuntu-latest, arch: x86, version: '1', name: ' on 32 bits'}
     steps:
       - uses: actions/checkout@v4
       - uses: julia-actions/setup-julia@v2
         with:
           version: ${{ matrix.version }}
+          arch: ${{ matrix.arch }}
       - uses: julia-actions/cache@v2
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1
@@ -33,7 +38,7 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           file: lcov.info
           parallel: true
-          flag-name: julia-${{ matrix.version }}
+          flag-name: julia-${{ matrix.version }}-${{ matrix.os }}-${{ matrix.arch }}
 
   coverage:
     needs: test

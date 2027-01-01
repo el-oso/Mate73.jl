@@ -6,8 +6,8 @@
 
 The MATLAB type of a variable, taken from the note beside it in the file.
 
-`MAT_UNSUPPORTED` covers everything this package does not read. So you can look through a
-whole file and skip what you cannot use. Nothing stops with an error.
+`MAT_UNSUPPORTED` covers everything this package does not read, a link to a path among them. So
+you can look through a whole file and skip what you cannot use. Nothing stops with an error.
 """
 @enum MatClass::UInt8 begin
     MAT_UNSUPPORTED
@@ -61,6 +61,7 @@ struct MatFile
     # The subsystem is parsed on first use and kept here. A vector of at most one element is
     # the cache: an immutable file object with a mutable field would not be concrete.
     mcos::Vector{McosState}
+    lock::ReentrantLock   # held while `mcos` is filled, so several tasks can read one file
 end
 
 """
@@ -83,7 +84,7 @@ function matopen(path::String)
     try
         h5 = open_h5(path)
         names, addrs = rootentries(h5)
-        return MatFile(h5, names, addrs, McosState[])
+        return MatFile(h5, names, addrs, McosState[], ReentrantLock())
     catch e
         damaged(e)
     end
@@ -319,6 +320,10 @@ function walkpath(
         for i in eachindex(names)
             if names[i] == part
                 found = addrs[i]
+                found >= 0 || error(
+                    "\"", path, "\" leads to a link to a path rather than to a value, and such ",
+                    "links are not followed",
+                )
                 break
             end
         end
@@ -367,8 +372,8 @@ Does this dataset stand for MATLAB objects?
 
 At the top level MATLAB writes a note beside an object variable. Inside `#subsystem#` it
 writes no note, so an object held by another object carries only the tag its index array
-starts with. MATLAB reads any `uint32` list of values that starts with that tag as an object,
-and so does this.
+starts with. Ordinary numbers can start the same way, so the ids after the tag must also be
+those of objects the file holds.
 
 Reading the tag costs a read of the values, so the shape is checked first: an index array is
 a single row or a single column, never a wider one.
@@ -380,7 +385,11 @@ function isobjectref(f::MatFile, oi::ObjInfo)
     iszero(oi.mobject) || return false
     (oi.mclass == "uint32" && oi.nd == 2 && !oi.mempty) || return false
     (matdim(oi.dims, 1, 2) == 1 || matdim(oi.dims, 2, 2) == 1) || return false
-    return !isempty(objectids(f, oi))
+    ids = objectids(f, oi)
+    isempty(ids) && return false
+    # The first entry of the table is a placeholder, so the ids count from 1.
+    n = length(mcos(f).tables.object_class) - 1
+    return all(id -> 1 <= id <= n, ids)
 end
 
 """
@@ -503,6 +512,9 @@ An object and a sparse array both report `MAT_UNSUPPORTED`. Neither is a plain a
 object, use [`matobjectclass`](@ref) instead.
 """
 function matclass(f::MatFile, key)
+    key isa String && for i in eachindex(f.names)
+        (f.names[i] == key && f.addrs[i] < 0) && return MAT_UNSUPPORTED
+    end
     oi = objinfo(f.h5, address(f, key))
     # A MATLAB object, or a sparse array, is not the plain class its attribute names.
     (oi.msparse < 0 && !isobjectref(f, oi)) || return MAT_UNSUPPORTED
@@ -595,6 +607,9 @@ function checkdatatype(oi::ObjInfo, ::Type{T}, name::String) where {T}
     if want == DT_COMPOUND
         # The total width alone does not separate a complex double from a pair of 8-byte
         # whole numbers: both are 16 bytes. The halves settle it.
+        oi.dt_member_class >= 0 || error(
+            "variable \"", name, "\" holds records of named values, not complex numbers",
+        )
         R = real(T)
         oi.dt_member_class == dtclass(R) || error(
             "variable \"", name, "\" holds complex numbers whose halves are ",
@@ -834,6 +849,30 @@ than any characters. Its `MATLAB_class` note still says `char`, so that settles 
 ischararray(oi::ObjInfo) = oi.int_decode == 2 || (oi.mempty && oi.mclass == "char")
 
 """
+Error unless the characters are stored the one way this package reads: as whole numbers with no
+sign, least significant byte first. Any other way would give characters that are not the text.
+"""
+function checktext(oi::ObjInfo, name::String)
+    (oi.dt_class == DT_FIXED && !oi.dt_signed) ||
+        error("variable \"", name, "\" stores its characters as something other than unsigned numbers")
+    oi.dt_bigendian &&
+        error("variable \"", name, "\" stores its characters most significant byte first")
+    return nothing
+end
+
+"""
+Does an array of these dimensions hold one row of text? Dimensions of 1 past the second say
+nothing: libhdf5 writes MATLAB's 1xN as 1xNx1. Any other makes it several rows.
+"""
+function isonerow(dims::Vector{Int})
+    (length(dims) >= 2 && isone(dims[1])) || return false
+    for k in 3:length(dims)
+        isone(dims[k]) || return false
+    end
+    return true
+end
+
+"""
     matread(f, name, Array{Char,N}) -> Array{Char,N}
 
 Read MATLAB text of any shape, one item at a time.
@@ -853,6 +892,7 @@ function matread(f::MatFile, key, ::Type{Array{Char, N}}) where {N}
     rankfits(oi.dims, oi.nd, N) ||
         error("variable \"", name, "\" has rank ", oi.nd, ", not ", N)
 
+    checktext(oi, name)
     # The code units are read as the integer they are stored as, then widened one for one.
     if oi.dt_size == 1
         return map(Char, readvalues(f, oi, name, Array{UInt8, N}))
@@ -897,8 +937,8 @@ end
 
 Read one row of MATLAB text as a `String`.
 
-MATLAB keeps text as 16-bit units, or as bytes for plain text. This function handles both, and
-joins any pair of units that stands for one character.
+MATLAB keeps text as 16-bit units. This function joins any pair of units that stands for one
+character. Some tools store text as bytes; each byte is then one unit, so `0xe9` is "é".
 
 Text with more than one row has no single string form. This function stops with an error in
 that case. It does not join the rows. Use the `Array{Char,N}` method instead.
@@ -910,23 +950,18 @@ function matread(f::MatFile, key, ::Type{String})
     oi.mempty && return ""
 
     dims = matsize(f.h5, oi)
-    # A char row vector may carry trailing singleton dimensions — libhdf5 writes MATLAB's
-    # 1xN as 1xNx1 — and those say nothing about the shape, so only the first dimension
-    # has to be 1 and the rest multiply out to the length.
     # Only scalars are interpolated here: printing the dimension vector would pull array
     # `show` into the call graph, and it is not statically resolvable.
-    n = 1
-    for k in 2:length(dims)
-        n *= dims[k]
-    end
-    (length(dims) >= 2 && dims[1] == 1) ||
-        error(
+    isonerow(dims) || error(
         "variable \"", name, "\" is not a 1xN char array; it has rank ", length(dims),
-        " and first dimension ", dims[1]
+        " and first dimension ", isempty(dims) ? 0 : dims[1],
     )
+    checktext(oi, name)
+    n = dims[2]
     if oi.dt_size == 1
         checkstored(f, oi, name, 1)
-        return String(readvalues!(Vector{UInt8}(undef, n), f, oi, name))
+        bytes = readvalues!(Vector{UInt8}(undef, n), f, oi, name)
+        return transcode(String, Vector{UInt16}(bytes))
     elseif oi.dt_size == 2
         checkstored(f, oi, name, 2)
         return transcode(String, readvalues!(Vector{UInt16}(undef, n), f, oi, name))

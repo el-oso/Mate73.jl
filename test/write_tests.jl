@@ -258,7 +258,7 @@ end
     push!(MatWriter(), "s", Dict("_x" => 1.0))
     @test_throws "needs a name" push!(MatWriter(), "", 1.0)
     path = joinpath(mktempdir(), "long.mat")
-    @test_throws "does not fit" matwrite(path, "x"^65535 => 1.0)
+    @test_throws "too long" matwrite(path, "x"^65535 => 1.0)
     @test !isfile(path)
 end
 

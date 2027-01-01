@@ -419,6 +419,9 @@ matwrite("copy.mat", matread("original.mat"))
 matwrite("copy.mat", MAT.matread("original.mat"))
 ```
 
+Load MAT.jl with `import MAT`. Both packages export `matread`, `matwrite` and `matopen`, so after
+`using MAT` and `using Mate73` together those names work only with the package in front.
+
 | you give | MATLAB sees |
 |---|---|
 | an `AbstractDict` | a struct, one field per key; the fields of a plain `Dict` are sorted by name |
@@ -462,9 +465,9 @@ such as `nothing` or an `Int128`, stops with an error that says where it is, as 
 
 ## Where the package stops
 
-**Read this part first: two limits can give you an answer that is not the one you expect.**
+**Read this part first: three limits can give you an answer that is not the one you expect.**
 
-Everything else here either works or stops with an error. These 2 do neither.
+Everything else here is meant to work or to stop with an error. These 3 do neither.
 
 **The order of more than 4000 struct fields.** A struct keeps the order of its fields, both when
 written and when read. One with more than 4000 fields is written without it, so MATLAB lists them
@@ -488,6 +491,9 @@ one here.
 | a `categorical` element MATLAB shows as `<undefined>` | error; there is no text to give |
 | a property MATLAB keeps in the table rather than beside it | error |
 | an empty `Tuple`, on write | error; an empty `Array{Any}` writes an empty cell |
+| a soft or external link, which only other HDF5 tools write | error; `keys` lists it and `matclass` gives `MAT_UNSUPPORTED` |
+| a compound that is not a complex number | error |
+| text that is not valid UTF-8, on write | error |
 | text above code point 65535, as `Array{Char,N}` | 2 units, not 1; the `String` method joins them |
 
 ### What is not built yet

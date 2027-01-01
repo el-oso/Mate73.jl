@@ -107,6 +107,8 @@ object was given by `addprop`.
 """
 function checkname(name::String, field::Bool)
     isempty(name) && error("a variable needs a name")
+    # An HDF5 name could be longer, but the message that holds it takes at most 64 KiB.
+    sizeof(name) < 65_000 || error("a name of ", sizeof(name), " bytes is too long")
     ok = true
     for (i, c) in enumerate(codeunits(name))
         letter = UInt8('a') <= (c | 0x20) <= UInt8('z')
@@ -838,7 +840,11 @@ end
 
 "Text becomes a 1xN char array."
 function addvalue!(w::MatWriter, parent::Int, name::String, s::AbstractString)
-    units = transcode(UInt16, String(s))
+    text = String(s)
+    units = transcode(UInt16, text)
+    # Bytes that are not UTF-8 turn into other characters on the way.
+    transcode(String, units) == text ||
+        error("the text for \"", name, "\" is not valid UTF-8, so MATLAB has no form for it")
     isempty(units) && return addnode!(w, parent, emptynode(name, "char", [0, 0]))
     return addtext!(w, parent, name, units, [length(units), 1])
 end
@@ -849,11 +855,20 @@ addvalue!(w::MatWriter, parent::Int, name::String, c::AbstractChar) =
 
 """
 An array of characters keeps its shape, which is how [`matread`](@ref) gives back text of
-more than one row. Each character must fit one UTF-16 code unit, as it does in MATLAB.
+more than one row. Each character must fit one UTF-16 code unit, as it does in MATLAB; a
+`String` can hold the others.
 """
 function addvalue!(w::MatWriter, parent::Int, name::String, a::AbstractArray{<:AbstractChar})
     isempty(a) && return addnode!(w, parent, emptynode(name, "char", collect(size(a))))
-    return addtext!(w, parent, name, UInt16[UInt16(c) for c in vec(a)], hdf5dims(a))
+    units = Vector{UInt16}(undef, length(a))
+    for (i, c) in enumerate(a)
+        (!Base.ismalformed(c) && UInt32(c) <= 0xffff) || error(
+            "an array of characters holds one that does not fit the 2 bytes MATLAB gives it; ",
+            "write the text for \"", name, "\" as a String",
+        )
+        units[i] = UInt16(c)
+    end
+    return addtext!(w, parent, name, units, hdf5dims(a))
 end
 
 # MAT.jl reads an empty cell, `{}`, as an array of element type `Union{}`. That type is a
@@ -972,11 +987,15 @@ function addvalue!(w::MatWriter, parent::Int, name::String, a::AbstractArray)
     return i
 end
 
+"The name a key gives a variable or a struct field."
+matname(k::Union{AbstractString, Symbol}) = String(k)
+matname(k) = error("a MATLAB name is text, so a key cannot be of type ", typeof(k))
+
 """
 The pairs of `d`, sorted by name unless `d` keeps an order, as an `OrderedDict` does. The order a
 `Dict` gives says nothing, and may differ from one Julia version to the next.
 """
-ordered(d::AbstractDict) = isordered(typeof(d)) ? d : sort!(collect(d); by = p -> String(first(p)))
+ordered(d::AbstractDict) = isordered(typeof(d)) ? d : sort!(collect(d); by = p -> matname(first(p)))
 
 """
 A dictionary becomes a MATLAB struct, one field per key. This is what MAT.jl and
@@ -990,7 +1009,7 @@ function addvalue!(w::MatWriter, parent::Int, name::String, d::AbstractDict)
     isempty(d) && return addnode!(w, parent, emptynode(name, "struct", [1, 1]))
     i = addnode!(w, parent, groupnode(name, Vector{UInt8}[matlab_class_attribute("struct")]))
     for (k, v) in ordered(d)
-        addvalue!(w, i, String(k), v)
+        addvalue!(w, i, matname(k), v)
     end
     return i
 end
@@ -1074,6 +1093,10 @@ matwrite(
 
 MATLAB reads the result. Large arrays are compressed when that makes them smaller. To turn that
 off, build the file with [`MatWriter`](@ref)`(compress = false)`.
+
+The whole file is built in memory first, so writing needs room for about 3 times the data. A file
+that is already there is replaced only once the new one is whole. That takes a second file beside
+it for a moment, so the directory must be writable too.
 """
 function matwrite(path::String, w::MatWriter)
     isempty(w.nodes[ROOT].children) && error("nothing to write")
@@ -1212,7 +1235,7 @@ This cannot be used inside a small compiled program.
 function matwrite(path::String, d::AbstractDict)
     w = MatWriter()
     for (k, v) in ordered(d)
-        push!(w, String(k), v)
+        push!(w, matname(k), v)
     end
     return matwrite(path, w)
 end
@@ -1226,7 +1249,7 @@ each name and value unknown and the calls on them unresolvable.
 """
 @generated function matwrite(path::String, pairs::Pair...)
     adds = [
-        :(push!(w, String(pairs[$i].first), pairs[$i].second))
+        :(push!(w, matname(pairs[$i].first), pairs[$i].second))
             for i in eachindex(pairs)
     ]
     return quote

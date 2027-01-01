@@ -12,6 +12,13 @@ e.flags = [true false; false true];
 e.text = ['hello w' char(246) 'rld'];
 e.empty = zeros(0, 3);
 e.emptytext = '';
+e.emptyflags = false(0, 2);
+e.emptyint = zeros(3, 0, 'int16');
+e.emptysingle = zeros(0, 1, 'single');
+e.emptycomplex = zeros(0, 3);
+e.emptynd = zeros(2, 0, 4);
+e.charsnd = reshape('abcdef', [1 3 2]);
+e.emoji = ['a' char([55357 56832]) 'b'];
 e.cfg = struct('gain', 2.5, 'mode', 'fast', 'on', true, 'limits', struct('lo', 1, 'hi', 10));
 e.runs = {[1 2], 'second', struct('name', 'third', 'ok', true)};
 e.big = zeros(1000, 1000);
@@ -95,6 +102,16 @@ try
 catch err
     fprintf('names.mat does not load: %s\n', err.message);
 end
+
+% Files with values Mate73 does not write, to check how it reads them.
+missingtext = ["a" string(missing)];
+present = ["a" "b"];
+tagged = uint32([3707764736 2 1 1 1 1]);
+save(fullfile(here, 'special.mat'), 'missingtext', 'present', 'tagged', '-v7.3');
+s = load(fullfile(here, 'special.mat'));
+fprintf('MATLAB reads a number list that looks like an object as a %s %s\n', class(s.tagged), mat2str(size(s.tagged)));
+u.tagged = tagged;
+save(fullfile(here, 'tagged.mat'), '-struct', 'u', '-v7.3');
 
 % Whether an array can grow in place, which depends on how it was stored.
 for f = {'theirs.mat', 'ours.mat'}

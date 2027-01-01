@@ -20,7 +20,7 @@ using Mmap
 using Dates: DateTime, Millisecond
 using OrderedCollections: OrderedDict, isordered
 using ChunkCodecLibZlib: ZlibDecodeOptions, ZlibEncodeOptions
-using ChunkCodecLibZlib.ChunkCodecCore: DecodingError, try_decode!, try_encode!, is_size
+using ChunkCodecCore: DecodingError, try_decode!, try_encode!, is_size
 
 export matopen, matread, matref, matsize, matclass, matkeys, matobjectclass, MatClass, MatRef,
     matwrite, MatWriter, @matload, matstructs, @matstructs, tostruct

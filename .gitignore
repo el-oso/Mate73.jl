@@ -6,7 +6,4 @@ docs/build
 docs/node_modules
 docs/.vitepress
 docs/package-lock.json
-matlab/names.mat
-matlab/ours.mat
-matlab/theirs.mat
-matlab/edited.mat
+matlab/*.mat

@@ -99,6 +99,9 @@ function matread(f::MatFile, key, ::Type{Array{String, N}}) where {N}
     out = Array{String, N}(undef, dims)
     from = 1
     for i in eachindex(out)
+        # MATLAB gives a missing string the largest length there is.
+        lengths[i] == typemax(UInt64) &&
+            error("variable \"", name, "\" holds a <missing> string, which has no text")
         to = from + Int(lengths[i]) - 1
         to <= length(units) || error("variable \"", name, "\" ends before its text does")
         out[i] = transcode(String, units[from:to])
